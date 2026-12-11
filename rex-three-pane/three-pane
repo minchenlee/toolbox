@@ -1,0 +1,21 @@
+#!/usr/bin/env zsh
+# three-pane: run the Rex `three_pane` action from the current pane, then fix the widths.
+# Usage: three-pane [DIR] [SIDE]     (SIDE = width of each side column, default 0.22)
+# Rex re-balances a row after it draws new panes, so we wait and resize afterwards.
+emulate -L zsh
+rex=${commands[rex]:-${REX_BIN_DIR:+$REX_BIN_DIR/rex}}
+[[ -z $rex ]] && rex="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+[[ -x $rex ]] || { print -u2 "three-pane: rex CLI not found"; exit 1; }
+[[ -n $REX_BLOCK ]] || { print -u2 "three-pane: run this inside a Rex pane"; exit 1; }
+dir=${1:-$PWD}; side=${2:-0.22}
+out=$("$rex" do three_pane block="$REX_BLOCK" dir="${dir:A}" side="$side") || exit 1
+[[ $out =~ '"left":"([^"]+)"' ]] && left=$match[1]
+[[ $out =~ '"right":"([^"]+)"' ]] && right=$match[1]
+[[ -n $left && -n $right ]] || { print -u2 "three-pane: unexpected reply: $out"; exit 1; }
+sleep ${THREE_PANE_DELAY:-0.6}
+"$rex" do -e "
+local _,e=rex.session.resize_pane{direction='horizontal',before_block_id='$left',after_block_id='$REX_BLOCK',ratio=$side}
+if e then error(e,0) end
+local _,e2=rex.session.resize_pane{direction='horizontal',before_block_id='$REX_BLOCK',after_block_id='$right',ratio=(1-2*$side)/(1-$side)}
+if e2 then error(e2,0) end
+return 'ok'" >/dev/null || exit 1
