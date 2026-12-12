@@ -10,7 +10,7 @@ File-backed multi-agent coordination harness built around `hc` (`herdr-core`) an
 
 ## Documentation
 
-- **Visual Overview & Flows**: [docs/overview.md](docs/overview.md) (Mermaid lifecycle diagrams + transferrable patterns)
+- **Visual Overview & Flows**: [docs/overview.md](docs/overview.md) (SVG lifecycle and hook-loop diagrams + transferrable patterns)
 - **Full Technical Reference**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Standalone HTML Explainer**: [docs/architecture.html](docs/architecture.html)
 - **Retirement Retrospective**: [docs/retirement/README.md](docs/retirement/README.md), [docs/retirement/keep-or-drop.md](docs/retirement/keep-or-drop.md), [docs/retirement/retired-services.md](docs/retirement/retired-services.md)
@@ -31,9 +31,21 @@ Pair heavy local builds with [`../slotq`](../slotq/) to serialize CPU/RAM-heavy 
 
 ---
 
+## Requirements
+
+- macOS or Linux, `bash`, and `python3` 3.9 or newer (standard library only).
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) for the hooks and skills.
+- `hc` (`herdr-core`) and the `herdr` CLI/app on `PATH` for live multi-pane runs. Both come from [herdr.dev](https://herdr.dev):
+  ```sh
+  curl -fsSL https://releases.herdr.dev/core/install.sh | sh   # hc (herdr-core), see herdr.dev/core
+  curl -fsSL https://releases.herdr.dev/app/install.sh | sh    # Herdr app, see herdr.dev/download
+  ```
+  Without them the installer, `ticket`, `roles`, the hooks and `./verify.sh` still work; `herdr-send`, `dorm`, `hc-layout` and the watchers need them.
+- Optional: [`../slotq`](../slotq/), `gh`, `codex`.
+
 ## Quick Start
 
-Preview target paths before touching disk:
+From the root of a clone of this repo (see the [toolbox README](../README.md#get-a-tool)), preview target paths before touching disk:
 
 ```bash
 cd herdr-harness
@@ -46,6 +58,10 @@ Install scripts into `~/.local/share/herdr-harness`, symlink CLIs into `~/.local
 ./install.sh
 ```
 
+> **The hooks are global.** `install.sh` merges five hooks into `~/.claude/settings.json`, so they run in every Claude Code session on the machine, not only in `hc` panes. Your own hooks stay. Use `--no-hooks` to skip this, or `--claude-dir DIR` to target another config dir. `--uninstall` removes only the harness entries.
+
+Tell your agents about the harness: copy the snippet in [`rules/AGENTS-snippet.md`](rules/AGENTS-snippet.md) into the `CLAUDE.md` or `AGENTS.md` of each repo they work in. The installer does not do this for you.
+
 Customize defaults (`lead_orchestrator`, `default_space`, `default_model`, `main_push_allowed_repos`, binary overrides) in `$HERDR_HARNESS_HOME/config.json` (see `config.example.json`), or override the state path via `HERDR_HARNESS_HOME`.
 
 Run offline checks (syntax compilation with warnings as errors, JSON/SVG/plist validation, sanitization tests, hooks/CLI/installer tests):
@@ -53,6 +69,8 @@ Run offline checks (syntax compilation with warnings as errors, JSON/SVG/plist v
 ```bash
 ./verify.sh
 ```
+
+One CLI test checks that ticket evidence lives under your home folder, so run `./verify.sh` from a clone inside `$HOME`.
 
 Remove installed symlinks, scripts, hooks, skills, and launchd plists while preserving your state directory:
 

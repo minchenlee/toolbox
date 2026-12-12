@@ -8,35 +8,11 @@
 
 ## End-to-End Lifecycle
 
-```mermaid
-flowchart LR
-    U["User / Decision Queue"] -->|"tasks & ticket ask"| L["Lead Orchestrator"]
-    L -->|"1. hc run + roles put"| W["Worker Pane"]
-    L -->|"2. herdr-send (msg ID)"| W
-    W -->|"3. herdr-receipt ack"| S[("$HERDR_HARNESS_HOME\nState & Logs")]
-    W -->|"4. slotq run & codex exec"| V["Build & Review Gates"]
-    V -->|"5. --done-check + brief"| S
-    S -->|"6. herdr-watch poll"| L
-    W -.->|"park: resume.md"| D["dorm.json"]
-    D -.->|"wake: claude --resume"| W
-```
+![End-to-end lifecycle: lead orchestrator dispatches to a worker pane, which acks, runs build and review gates, writes state, and can park in dorm.json](./lifecycle.svg)
 
 ## Decision, Hook & Compaction Loops
 
-```mermaid
-flowchart TD
-    T["Tool Call / Prompt in Pane"] --> G{"agent-guard.py\n(PreToolUse)"}
-    G -->|"AskUserQuestion / bad codex / alias / worker hard stop"| X["Deny & Log to coord/agent-guard/log.jsonl"]
-    G -->|"Allowed"| E["Execute Command or Prompt"]
-
-    M["[msg id] Input"] --> R{"herdr-receipt.py\n(UserPromptSubmit)"}
-    R -->|"Duplicate ID"| XD["Block Replay"]
-    R -->|"First Delivery"| OK["Write messages/receipts.jsonl"]
-
-    C["Context Near Limit (PreCompact)"] --> H["ctx-handoff.py"]
-    H -->|"Save 6-section handoff"| F["handoffs/<agent>.md"]
-    F -->|"Inject on SessionStart compact"| W2["Fresh Context Window (<24h)"]
-```
+![Hook loops: agent-guard.py denies or allows tool calls, herdr-receipt.py blocks replayed messages, ctx-handoff.py saves and re-injects a handoff on compaction](./hook-loops.svg)
 
 ## Core Ideas That Outlived `herdr`
 

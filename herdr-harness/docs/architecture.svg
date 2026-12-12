@@ -1,66 +1,53 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" aria-label="herdr-harness multi-agent coordination architecture">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0L10 5L0 10z" fill="#18181b"/>
-    </marker>
-    <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0L10 5L0 10z" fill="#52525b"/>
-    </marker>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9ca3af"/></marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f6fdb"/></marker>
+    <marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9a6a00"/></marker>
+    <marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2e8b4a"/></marker>
+    <marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#d0242b"/></marker>
+    <marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7c3aed"/></marker>
   </defs>
-  <rect width="960" height="440" rx="16" fill="#fafafa"/>
-  <g fill="#ffffff" stroke="#18181b" stroke-width="1.5">
-    <rect x="28" y="42" width="164" height="68" rx="12"/>
-    <rect x="292" y="42" width="212" height="68" rx="12" stroke-width="2.2"/>
-    <rect x="614" y="42" width="318" height="68" rx="12"/>
-    <rect x="614" y="156" width="150" height="58" rx="12" stroke="#52525b"/>
-    <rect x="782" y="156" width="150" height="58" rx="12" stroke="#52525b"/>
-    <rect x="292" y="254" width="640" height="82" rx="12" stroke-dasharray="6 4"/>
-    <rect x="28" y="254" width="212" height="82" rx="12"/>
-    <rect x="28" y="358" width="904" height="58" rx="10" fill="#f4f4f5" stroke="#d4d4d8"/>
-  </g>
-  <g fill="none" stroke="#18181b" stroke-width="1.5">
-    <path d="M192 76H286" marker-end="url(#arrow)"/>
-    <path d="M504 64H608" marker-end="url(#arrow)"/>
-    <path d="M614 90H510" marker-end="url(#arrow)"/>
-    <path d="M689 110V152" stroke="#52525b" marker-end="url(#arrow-muted)"/>
-    <path d="M857 110V152" stroke="#52525b" marker-end="url(#arrow-muted)"/>
-    <path d="M773 214V250" marker-end="url(#arrow)"/>
-    <path d="M398 110V250" marker-end="url(#arrow)"/>
-    <path d="M240 295H286" marker-end="url(#arrow)"/>
-    <path d="M134 254V116" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
-  </g>
-  <g fill="#18181b" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" text-anchor="middle">
-    <text x="110" y="72" font-size="15" font-weight="600">User</text>
-    <text x="110" y="92" font-size="12" fill="#52525b">Terminal / Herdr UI</text>
-
-    <text x="398" y="72" font-size="15" font-weight="600">Lead Orchestrator</text>
-    <text x="398" y="92" font-size="12" fill="#52525b">hc run · roles · hc-layout</text>
-
-    <text x="773" y="72" font-size="15" font-weight="600">Worker Panes (hc / herdr)</text>
-    <text x="773" y="92" font-size="12" fill="#52525b">claude -n &lt;domain&gt;-&lt;work&gt;-&lt;func&gt;</text>
-
-    <text x="239" y="64" font-size="11.5" fill="#52525b">tasks / ticket ask</text>
-    <text x="559" y="54" font-size="11.5" fill="#52525b">herdr-send</text>
-    <text x="559" y="108" font-size="11.5" fill="#52525b">status / report</text>
-
-    <text x="689" y="182" font-size="13" font-weight="600" fill="#27272a">slotq</text>
-    <text x="689" y="199" font-size="11" fill="#52525b">build / default / light</text>
-
-    <text x="857" y="182" font-size="13" font-weight="600" fill="#27272a">ticket &amp; roadmap</text>
-    <text x="857" y="199" font-size="11" fill="#52525b">--done-check · contracts/</text>
-
-    <text x="612" y="286" font-size="15" font-weight="600">$HERDR_HARNESS_HOME (file-backed state)</text>
-    <text x="612" y="308" font-size="12" fill="#52525b">roles.json · tasks/tasks.jsonl · messages/ · handoffs/ · dorm.json · contracts/ · reports/</text>
-
-    <text x="386" y="186" font-size="11.5" text-anchor="end" fill="#52525b">roles put / dorm</text>
-    <text x="760" y="238" font-size="11.5" text-anchor="end" fill="#52525b">ticket put</text>
-
-    <text x="134" y="286" font-size="15" font-weight="600">Watchers (launchd)</text>
-    <text x="134" y="308" font-size="12" fill="#52525b">herdr-watch · hc-autolayout</text>
-    <text x="263" y="285" font-size="11.5" fill="#52525b">poll</text>
-    <text x="142" y="184" font-size="11.5" text-anchor="start" fill="#52525b">stall / ask / roadmap nudge</text>
-
-    <text x="480" y="382" font-size="13" font-weight="600">Claude Code Hooks (per agent session)</text>
-    <text x="480" y="401" font-size="11.5" fill="#52525b">agent-guard.py (hard stops) · herdr-receipt.py (delivery acks) · rules-check-hook.py (rule diffs) · ctx-handoff.py (PreCompact resume)</text>
+  <rect width="960" height="440" rx="16" fill="#ffffff"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+  <rect x="28" y="42" width="164" height="68" rx="12" fill="#ffffff" stroke="#9ca3af" stroke-width="2"/>
+  <rect x="292" y="42" width="212" height="68" rx="12" fill="#eaf1fd" stroke="#2f6fdb" stroke-width="2"/>
+  <rect x="614" y="42" width="318" height="68" rx="12" fill="#f6f0e3" stroke="#9a6a00" stroke-width="2"/>
+  <rect x="614" y="156" width="150" height="58" rx="12" fill="#f6f0e3" stroke="#9a6a00" stroke-width="2"/>
+  <rect x="782" y="156" width="150" height="58" rx="12" fill="#e8f3ea" stroke="#2e8b4a" stroke-width="2"/>
+  <rect x="292" y="254" width="640" height="82" rx="12" fill="#f4f4f5" stroke="#71717a" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="28" y="254" width="212" height="82" rx="12" fill="#f3effd" stroke="#7c3aed" stroke-width="2"/>
+  <rect x="28" y="358" width="904" height="58" rx="10" fill="#fafafa" stroke="#d4d4d8" stroke-width="1.5"/>
+  <path d="M192 76H286" fill="none" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#a-gray)"/>
+  <path d="M504 64H608" fill="none" stroke="#2f6fdb" stroke-width="1.8" marker-end="url(#a-blue)"/>
+  <path d="M614 90H510" fill="none" stroke="#9a6a00" stroke-width="1.8" marker-end="url(#a-amber)"/>
+  <path d="M689 110V152" fill="none" stroke="#9a6a00" stroke-width="1.8" marker-end="url(#a-amber)"/>
+  <path d="M857 110V152" fill="none" stroke="#9a6a00" stroke-width="1.8" marker-end="url(#a-amber)"/>
+  <path d="M857 214V250" fill="none" stroke="#2e8b4a" stroke-width="1.8" marker-end="url(#a-green)"/>
+  <path d="M398 110V250" fill="none" stroke="#2f6fdb" stroke-width="1.8" marker-end="url(#a-blue)"/>
+  <path d="M240 295H286" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#a-purple)"/>
+  <path d="M134 254V116" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#a-purple)"/>
+  <text x="110" y="72" font-size="15" fill="#18181b" font-weight="600" text-anchor="middle">User</text>
+  <text x="110" y="92" font-size="12.5" fill="#52525b" text-anchor="middle">Terminal / Herdr UI</text>
+  <text x="398" y="72" font-size="15" fill="#18181b" font-weight="600" text-anchor="middle">Lead Orchestrator</text>
+  <text x="398" y="92" font-size="12.5" fill="#52525b" text-anchor="middle">hc run · roles · hc-layout</text>
+  <text x="773" y="72" font-size="15" fill="#18181b" font-weight="600" text-anchor="middle">Worker Panes (hc / herdr)</text>
+  <text x="773" y="92" font-size="12.5" fill="#52525b" text-anchor="middle">claude -n &lt;domain&gt;-&lt;work&gt;-&lt;func&gt;</text>
+  <text x="240" y="66" font-size="10.5" fill="#52525b" text-anchor="middle">tasks / ticket ask</text>
+  <text x="559" y="54" font-size="11.5" fill="#2f6fdb" text-anchor="middle">herdr-send</text>
+  <text x="559" y="108" font-size="11.5" fill="#8a5f00" text-anchor="middle">status / report</text>
+  <text x="689" y="182" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">slotq</text>
+  <text x="689" y="199" font-size="11" fill="#52525b" text-anchor="middle">build / default / light</text>
+  <text x="857" y="182" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">ticket &amp; roadmap</text>
+  <text x="857" y="199" font-size="11" fill="#52525b" text-anchor="middle">--done-check · contracts/</text>
+  <text x="612" y="286" font-size="15" fill="#18181b" font-weight="600" text-anchor="middle">$HERDR_HARNESS_HOME (file-backed state)</text>
+  <text x="612" y="308" font-size="12" fill="#52525b" text-anchor="middle">roles.json · tasks/tasks.jsonl · messages/ · handoffs/ · dorm.json · contracts/ · reports/</text>
+  <text x="406" y="186" font-size="11.5" fill="#2f6fdb" text-anchor="start">roles put / dorm</text>
+  <text x="849" y="238" font-size="11.5" fill="#2e7d43" text-anchor="end">ticket put</text>
+  <text x="134" y="286" font-size="15" fill="#18181b" font-weight="600" text-anchor="middle">Watchers (launchd)</text>
+  <text x="134" y="306" font-size="12.5" fill="#52525b" text-anchor="middle">herdr-watch · hc-autolayout</text>
+  <text x="263" y="285" font-size="11.5" fill="#6d28d9" text-anchor="middle">poll</text>
+  <text x="142" y="184" font-size="11.5" fill="#6d28d9" text-anchor="start">stall / ask / roadmap nudge</text>
+  <text x="480" y="382" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">Claude Code Hooks (per agent session)</text>
+  <text x="480" y="401" font-size="11.5" fill="#52525b" text-anchor="middle">agent-guard.py (hard stops) · herdr-receipt.py (delivery acks) · rules-check-hook.py (rule diffs) · ctx-handoff.py (PreCompact resume)</text>
   </g>
 </svg>

@@ -76,7 +76,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 root = pathlib.Path(sys.argv[1])
-ET.parse(root / "docs" / "architecture.svg")
+for svg in sorted((root / "docs").glob("*.svg")):
+    ET.parse(svg)
 for tmpl in sorted((root / "launchd").glob("*.plist.tmpl")):
     rendered = (
         tmpl.read_text(encoding="utf-8")

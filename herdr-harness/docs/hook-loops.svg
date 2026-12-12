@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 470" role="img" aria-label="herdr-harness hook loops: agent-guard PreToolUse, herdr-receipt UserPromptSubmit, ctx-handoff PreCompact">
+  <defs>
+    <marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9ca3af"/></marker>
+    <marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2f6fdb"/></marker>
+    <marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#9a6a00"/></marker>
+    <marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2e8b4a"/></marker>
+    <marker id="a-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#d0242b"/></marker>
+  </defs>
+  <rect width="1040" height="470" rx="16" fill="#ffffff"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+  <text x="175.0" y="38" font-size="11" fill="#71717a" font-weight="600" text-anchor="middle">TOOL-CALL GUARD</text>
+  <text x="520.0" y="38" font-size="11" fill="#71717a" font-weight="600" text-anchor="middle">MESSAGE RECEIPT</text>
+  <text x="865.0" y="38" font-size="11" fill="#71717a" font-weight="600" text-anchor="middle">CONTEXT COMPACTION</text>
+  <path d="M348 56V446" stroke="#e4e4e7" stroke-dasharray="4 4"/>
+  <path d="M693 56V446" stroke="#e4e4e7" stroke-dasharray="4 4"/>
+  <rect x="45" y="60" width="260" height="56" rx="12" fill="#ffffff" stroke="#9ca3af" stroke-width="2"/>
+  <text x="175.0" y="93" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">Tool Call / Prompt in Pane</text>
+  <path d="M175.0 150L293.0 200L175.0 250L57.0 200Z" fill="#eaf1fd" stroke="#2f6fdb" stroke-width="2"/>
+  <text x="175.0" y="197" font-size="13.5" fill="#18181b" font-weight="600" text-anchor="middle">agent-guard.py</text>
+  <text x="175.0" y="215" font-size="11.5" fill="#52525b" text-anchor="middle">(PreToolUse)</text>
+  <path d="M175.0 116V144" fill="none" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#a-gray)"/>
+  <rect x="20" y="350" width="145" height="84" rx="12" fill="#fdecec" stroke="#d0242b" stroke-width="2"/>
+  <rect x="185" y="350" width="145" height="84" rx="12" fill="#e8f3ea" stroke="#2e8b4a" stroke-width="2"/>
+  <path d="M92.5 215.0V344" fill="none" stroke="#d0242b" stroke-width="1.8" marker-end="url(#a-red)"/>
+  <path d="M257.5 215.0V344" fill="none" stroke="#2e8b4a" stroke-width="1.8" marker-end="url(#a-green)"/>
+  <rect x="26.9" y="268.0" width="131.1" height="48.0" rx="5" fill="#ffffff"/>
+  <text x="92.5" y="281.0" font-size="11" fill="#c81e25" font-weight="600" text-anchor="middle">AskUserQuestion /</text>
+  <text x="92.5" y="295.0" font-size="11" fill="#c81e25" font-weight="600" text-anchor="middle">bad codex / alias /</text>
+  <text x="92.5" y="309.0" font-size="11" fill="#c81e25" font-weight="600" text-anchor="middle">worker hard stop</text>
+  <rect x="229.6" y="282.0" width="55.9" height="20.0" rx="5" fill="#ffffff"/>
+  <text x="257.5" y="295.0" font-size="11" fill="#2e7d43" font-weight="600" text-anchor="middle">Allowed</text>
+  <text x="92.5" y="380.0" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">Deny &amp; Log</text>
+  <text x="92.5" y="397.0" font-size="11.5" fill="#52525b" text-anchor="middle">to coord/agent-guard/</text>
+  <text x="92.5" y="414.0" font-size="11.5" fill="#52525b" text-anchor="middle">log.jsonl</text>
+  <text x="257.5" y="388.5" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">Execute Command</text>
+  <text x="257.5" y="405.5" font-size="11.5" fill="#52525b" text-anchor="middle">or Prompt</text>
+  <rect x="390" y="60" width="260" height="56" rx="12" fill="#ffffff" stroke="#9ca3af" stroke-width="2"/>
+  <text x="520.0" y="93" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">[msg id] Input</text>
+  <path d="M520.0 150L638.0 200L520.0 250L402.0 200Z" fill="#eaf1fd" stroke="#2f6fdb" stroke-width="2"/>
+  <text x="520.0" y="197" font-size="13.5" fill="#18181b" font-weight="600" text-anchor="middle">herdr-receipt.py</text>
+  <text x="520.0" y="215" font-size="11.5" fill="#52525b" text-anchor="middle">(UserPromptSubmit)</text>
+  <path d="M520.0 116V144" fill="none" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#a-gray)"/>
+  <rect x="365" y="350" width="145" height="84" rx="12" fill="#fdecec" stroke="#d0242b" stroke-width="2"/>
+  <rect x="530" y="350" width="145" height="84" rx="12" fill="#e8f3ea" stroke="#2e8b4a" stroke-width="2"/>
+  <path d="M437.5 215.0V344" fill="none" stroke="#d0242b" stroke-width="1.8" marker-end="url(#a-red)"/>
+  <path d="M602.5 215.0V344" fill="none" stroke="#2e8b4a" stroke-width="1.8" marker-end="url(#a-green)"/>
+  <rect x="393.9" y="282.0" width="87.2" height="20.0" rx="5" fill="#ffffff"/>
+  <text x="437.5" y="295.0" font-size="11" fill="#c81e25" font-weight="600" text-anchor="middle">Duplicate ID</text>
+  <rect x="552.6" y="282.0" width="99.8" height="20.0" rx="5" fill="#ffffff"/>
+  <text x="602.5" y="295.0" font-size="11" fill="#2e7d43" font-weight="600" text-anchor="middle">First Delivery</text>
+  <text x="437.5" y="397.0" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">Block Replay</text>
+  <text x="602.5" y="388.5" font-size="13" fill="#18181b" font-weight="600" text-anchor="middle">Write</text>
+  <text x="602.5" y="405.5" font-size="11.5" fill="#52525b" text-anchor="middle">messages/receipts.jsonl</text>
+  <rect x="735" y="60" width="260" height="56" rx="12" fill="#ffffff" stroke="#9ca3af" stroke-width="2"/>
+  <rect x="735" y="158" width="260" height="56" rx="12" fill="#f6f0e3" stroke="#9a6a00" stroke-width="2"/>
+  <rect x="735" y="262" width="260" height="56" rx="12" fill="#f6f0e3" stroke="#9a6a00" stroke-width="2"/>
+  <rect x="735" y="366" width="260" height="56" rx="12" fill="#e8f3ea" stroke="#2e8b4a" stroke-width="2"/>
+  <text x="865.0" y="84" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">Context Near Limit</text>
+  <text x="865.0" y="102" font-size="11.5" fill="#52525b" text-anchor="middle">(PreCompact)</text>
+  <text x="865.0" y="191" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">ctx-handoff.py</text>
+  <text x="865.0" y="295" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">handoffs/&lt;agent&gt;.md</text>
+  <text x="865.0" y="390" font-size="14" fill="#18181b" font-weight="600" text-anchor="middle">Fresh Context Window</text>
+  <text x="865.0" y="408" font-size="11.5" fill="#52525b" text-anchor="middle">(&lt;24h)</text>
+  <path d="M865.0 116V152" fill="none" stroke="#9a6a00" stroke-width="1.8" marker-end="url(#a-amber)"/>
+  <path d="M865.0 214V256" fill="none" stroke="#9a6a00" stroke-width="1.8" marker-end="url(#a-amber)"/>
+  <path d="M865.0 318V360" fill="none" stroke="#2e8b4a" stroke-width="1.8" marker-end="url(#a-green)"/>
+  <rect x="790.0" y="229.0" width="149.9" height="20.0" rx="5" fill="#ffffff"/>
+  <text x="865.0" y="242.0" font-size="11" fill="#8a5f00" font-weight="600" text-anchor="middle">Save 6-section handoff</text>
+  <rect x="765.0" y="333.0" width="200.1" height="20.0" rx="5" fill="#ffffff"/>
+  <text x="865.0" y="346.0" font-size="11" fill="#2e7d43" font-weight="600" text-anchor="middle">Inject on SessionStart compact</text>
+  </g>
+</svg>
