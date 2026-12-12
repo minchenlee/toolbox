@@ -10,7 +10,7 @@ File-backed multi-agent coordination harness built around `hc` (`herdr-core`) an
 
 ## Documentation
 
-- **Visual Overview & Flows**: [docs/overview.md](docs/overview.md) (Mermaid lifecycle diagrams + transferrable patterns)
+- **Visual Overview & Flows**: [docs/overview.md](docs/overview.md) (SVG lifecycle and hook-loop diagrams + transferrable patterns)
 - **Full Technical Reference**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Standalone HTML Explainer**: [docs/architecture.html](docs/architecture.html)
 - **Retirement Retrospective**: [docs/retirement/README.md](docs/retirement/README.md), [docs/retirement/keep-or-drop.md](docs/retirement/keep-or-drop.md), [docs/retirement/retired-services.md](docs/retirement/retired-services.md)

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 470" role="img" aria-label="herdr-harness hook loops: agent-guard PreToolUse, herdr-receipt UserPromptSubmit, ctx-handoff PreCompact">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#18181b"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#52525b"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="470" rx="16" fill="#fafafa"/>
+  <g fill="#ffffff" stroke="#18181b" stroke-width="1.5">
+    <rect x="45" y="60" width="260" height="56" rx="12"/>
+    <path d="M175.0 150L293.0 200L175.0 250L57.0 200Z" stroke-width="2.2"/>
+    <rect x="20" y="350" width="145" height="84" rx="12" stroke="#52525b"/>
+    <rect x="185" y="350" width="145" height="84" rx="12"/>
+    <rect x="390" y="60" width="260" height="56" rx="12"/>
+    <path d="M520.0 150L638.0 200L520.0 250L402.0 200Z" stroke-width="2.2"/>
+    <rect x="365" y="350" width="145" height="84" rx="12" stroke="#52525b"/>
+    <rect x="530" y="350" width="145" height="84" rx="12"/>
+    <rect x="735" y="60" width="260" height="56" rx="12"/>
+    <rect x="735" y="158" width="260" height="56" rx="12"/>
+    <rect x="735" y="262" width="260" height="56" rx="12"/>
+    <rect x="735" y="366" width="260" height="56" rx="12"/>
+  </g>
+  <g fill="none" stroke="#18181b" stroke-width="1.5">
+    <path d="M348 56V446" stroke="#d4d4d8" stroke-dasharray="4 4"/>
+    <path d="M693 56V446" stroke="#d4d4d8" stroke-dasharray="4 4"/>
+    <path d="M175.0 116V144" marker-end="url(#arrow)"/>
+    <path d="M92.5 215.0V344" marker-end="url(#arrow)"/>
+    <path d="M257.5 215.0V344" marker-end="url(#arrow)"/>
+    <path d="M520.0 116V144" marker-end="url(#arrow)"/>
+    <path d="M437.5 215.0V344" marker-end="url(#arrow)"/>
+    <path d="M602.5 215.0V344" marker-end="url(#arrow)"/>
+    <path d="M865.0 116V152" marker-end="url(#arrow)"/>
+    <path d="M865.0 214V256" marker-end="url(#arrow)"/>
+    <path d="M865.0 318V360" marker-end="url(#arrow)"/>
+  </g>
+  <g fill="#18181b" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" text-anchor="middle">
+    <text x="175.0" y="38" font-size="11" font-weight="600" fill="#71717a">TOOL-CALL GUARD</text>
+    <text x="520.0" y="38" font-size="11" font-weight="600" fill="#71717a">MESSAGE RECEIPT</text>
+    <text x="865.0" y="38" font-size="11" font-weight="600" fill="#71717a">CONTEXT COMPACTION</text>
+    <text x="175.0" y="93" font-size="14" font-weight="600">Tool Call / Prompt in Pane</text>
+    <text x="175.0" y="197" font-size="13.5" font-weight="600">agent-guard.py</text>
+    <text x="175.0" y="215" font-size="11.5" fill="#52525b">(PreToolUse)</text>
+    <rect x="28.0" y="268.0" width="129.0" height="48.0" rx="5" fill="#fafafa"/>
+    <text x="92.5" y="281.0" font-size="11" fill="#52525b">AskUserQuestion /</text>
+    <text x="92.5" y="295.0" font-size="11" fill="#52525b">bad codex / alias /</text>
+    <text x="92.5" y="309.0" font-size="11" fill="#52525b">worker hard stop</text>
+    <rect x="229.9" y="282.0" width="55.1" height="20.0" rx="5" fill="#fafafa"/>
+    <text x="257.5" y="295.0" font-size="11" fill="#52525b">Allowed</text>
+    <text x="92.5" y="378" font-size="13" font-weight="600">Deny &amp; Log</text>
+    <text x="92.5" y="395" font-size="11.5" fill="#52525b">to coord/agent-guard/</text>
+    <text x="92.5" y="412" font-size="11.5" fill="#52525b">log.jsonl</text>
+    <text x="257.5" y="388" font-size="13" font-weight="600">Execute Command</text>
+    <text x="257.5" y="405" font-size="11.5" fill="#52525b">or Prompt</text>
+    <text x="520.0" y="93" font-size="14" font-weight="600">[msg id] Input</text>
+    <text x="520.0" y="197" font-size="13.5" font-weight="600">herdr-receipt.py</text>
+    <text x="520.0" y="215" font-size="11.5" fill="#52525b">(UserPromptSubmit)</text>
+    <rect x="394.5" y="282.0" width="85.9" height="20.0" rx="5" fill="#fafafa"/>
+    <text x="437.5" y="295.0" font-size="11" fill="#52525b">Duplicate ID</text>
+    <rect x="553.4" y="282.0" width="98.2" height="20.0" rx="5" fill="#fafafa"/>
+    <text x="602.5" y="295.0" font-size="11" fill="#52525b">First Delivery</text>
+    <text x="437.5" y="397" font-size="13" font-weight="600">Block Replay</text>
+    <text x="602.5" y="388" font-size="13" font-weight="600">Write</text>
+    <text x="602.5" y="405" font-size="11.5" fill="#52525b">messages/receipts.jsonl</text>
+    <text x="865.0" y="84" font-size="14" font-weight="600">Context Near Limit</text>
+    <text x="865.0" y="102" font-size="11.5" fill="#52525b">(PreCompact)</text>
+    <text x="865.0" y="191" font-size="14" font-weight="600">ctx-handoff.py</text>
+    <text x="865.0" y="295" font-size="14" font-weight="600">handoffs/&lt;agent&gt;.md</text>
+    <text x="865.0" y="390" font-size="14" font-weight="600">Fresh Context Window</text>
+    <text x="865.0" y="408" font-size="11.5" fill="#52525b">(&lt;24h)</text>
+    <rect x="791.2" y="229.0" width="147.5" height="20.0" rx="5" fill="#fafafa"/>
+    <text x="865.0" y="242.0" font-size="11" fill="#52525b">Save 6-section handoff</text>
+    <rect x="766.6" y="333.0" width="196.8" height="20.0" rx="5" fill="#fafafa"/>
+    <text x="865.0" y="346.0" font-size="11" fill="#52525b">Inject on SessionStart compact</text>
+  </g>
+</svg>
