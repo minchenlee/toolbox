@@ -20,11 +20,18 @@ The command waits for a free slot, then runs unchanged. Its output and exit stat
 
 ## Install
 
+Needs a Rust toolchain, 1.77 or newer (install with [rustup](https://rustup.rs)). From the root of a clone of this
+repo (see the [toolbox README](../README.md#get-a-tool)):
+
 ```sh
+cd slotq
 ./install.sh                  # builds release binary -> ~/.local/bin and creates default slotq-config
 ./install.sh --with-skill     # also installs the slotq skill into ~/.claude/skills/
 ./install.sh --with-herdr-mods # also installs the slotq and slotq-bar Herdr mods
 ```
+
+If you pass `--state-dir DIR`, also set `SLOTQ_DIR=DIR` in your shell profile, or slotq will look in the default
+folder and not find that config.
 
 Or build directly with Cargo:
 

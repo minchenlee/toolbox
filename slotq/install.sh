@@ -110,6 +110,10 @@ fi
 
 SLOTQ_DIR="$STATE_DIR" "$BIN_DIR/slotq" config
 echo "Installed slotq -> $BIN_DIR/slotq"
+DEFAULT_STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/slotq"
+if [[ "$STATE_DIR" != "$DEFAULT_STATE_DIR" && "${SLOTQ_DIR:-}" != "$STATE_DIR" ]]; then
+  echo "Note: set SLOTQ_DIR=$STATE_DIR in your shell profile so slotq finds this config."
+fi
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "Note: $BIN_DIR is not on your PATH."
 fi
