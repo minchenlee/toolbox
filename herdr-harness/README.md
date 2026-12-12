@@ -35,7 +35,12 @@ Pair heavy local builds with [`../slotq`](../slotq/) to serialize CPU/RAM-heavy 
 
 - macOS or Linux, `bash`, and `python3` 3.9 or newer (standard library only).
 - [Claude Code](https://docs.anthropic.com/en/docs/claude-code) for the hooks and skills.
-- `hc` (`herdr-core`) and the `herdr` CLI/app ([herdr.dev](https://herdr.dev)) on `PATH` for live multi-pane runs. Without them the installer, `ticket`, `roles`, the hooks and `./verify.sh` still work; `herdr-send`, `dorm`, `hc-layout` and the watchers need them.
+- `hc` (`herdr-core`) and the `herdr` CLI/app on `PATH` for live multi-pane runs. Both come from [herdr.dev](https://herdr.dev):
+  ```sh
+  curl -fsSL https://releases.herdr.dev/core/install.sh | sh   # hc (herdr-core), see herdr.dev/core
+  curl -fsSL https://releases.herdr.dev/app/install.sh | sh    # Herdr app, see herdr.dev/download
+  ```
+  Without them the installer, `ticket`, `roles`, the hooks and `./verify.sh` still work; `herdr-send`, `dorm`, `hc-layout` and the watchers need them.
 - Optional: [`../slotq`](../slotq/), `gh`, `codex`.
 
 ## Quick Start
