@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""hc-layout: place a live hc terminal into a Herdr app space.
+
+Sets labels `herdr.space`, `herdr.tab`, and `where`, and inserts its tab into the
+`herdr-app` document. Intended for workers started with `hc run --bg`.
+
+Usage:
+  hc-layout <hc name or address> [--space <space>] [--new-space --folder <dir>] [--dry-run]
+
+--space may be a space name in the document, a space id (sp...), or a herdr workspace id (wN).
+Default resolution when --space is omitted:
+  1. the terminal's own `herdr.space` label;
+  2. the space of the live agent named in its `parent` label (if present in the document);
+  3. the caller's space ($HC_TERMINAL_ID);
+  4. the configured default space (`config.json` `default_space`, default "Main").
+
+An unknown space name is refused unless `--new-space --folder <dir>` is given.
+Calls `hc` only when the core socket answers; never calls `herdr`.
+"""
+import hashlib
+import os
+import pathlib
+import sys
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import default_space, harness_home  # noqa: E402
+import hc_rpc as hm  # noqa: E402
+
+
+def ws_id(ws):
+    return "sp" + hashlib.sha256(f"herdr-workspace:{ws}".encode()).hexdigest()[:32]
+
+
+def space_id_for_name(name):
+    return "sp" + hashlib.sha256(f"hc-layout-space:{name}".encode()).hexdigest()[:32]
+
+
+def is_ws(x):
+    return len(x) <= 6 and x[:1] == "w" and x[1:].isalnum()
+
+
+def die(msg):
+    print(f"hc-layout: {msg}", file=sys.stderr)
+    return 1
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    target, args = argv[0], argv[1:]
+    dry = "--dry-run" in args
+    new_space = "--new-space" in args
+    args = [a for a in args if a not in ("--dry-run", "--new-space")]
+    opts = {}
+    while args:
+        k = args.pop(0)
+        if k not in ("--space", "--folder") or not args:
+            return die(f"unknown or incomplete option {k!r} (see --help)")
+        opts[k] = args.pop(0)
+
+    root = harness_home()
+    if not hm.hc_core_up():
+        return die("hc core socket does not answer: nothing called (hc would start a core)")
+    rc, t = hm.hc_json("get", target)
+    if rc != 0 or not isinstance(t, dict) or t.get("state") != "live":
+        return die(f"{target} is not a live hc terminal")
+    addr, name = t["address"], t.get("name") or t["address"]
+    have = t.get("labels") or {}
+
+    try:
+        spaces = hm.doc_check(hm.rpc("doc.get", {"name": hm.LAYOUT_DOC}).get("value"))
+    except (RuntimeError, OSError, ValueError) as e:
+        return die(f"cannot read the herdr-app document: {e}")
+    by_id = {s.get("id"): s for s in spaces}
+
+    want = opts.get("--space")
+    sp_name = sp_folder = None
+    if want is None:
+        caller = os.environ.get("HC_TERMINAL_ID")
+        csp = None
+        if caller and caller != addr:
+            rc, c = hm.hc_json("get", caller)
+            csp = ((c or {}).get("labels") or {}).get("herdr.space") if rc == 0 and isinstance(c, dict) else None
+            if csp not in by_id:
+                csp = None
+        psp = None
+        parent = (have.get("parent") or "").strip()
+        if not have.get("herdr.space") and parent and parent not in (name, addr):
+            rc, p = hm.hc_json("get", parent)
+            if rc == 0 and isinstance(p, dict) and p.get("state") == "live" and p.get("address") != addr:
+                psp = (p.get("labels") or {}).get("herdr.space")
+            if psp not in by_id:
+                psp = None
+        sp = have.get("herdr.space") or psp or csp
+        if not sp:
+            fallback_name = default_space(root)
+            hits = [s for s in spaces if s.get("name") == fallback_name]
+            if hits:
+                sp = hits[0]["id"]
+            else:
+                sp = space_id_for_name(fallback_name)
+                sp_name = fallback_name
+    elif want.startswith("sp") and len(want) == 34:
+        sp = want
+    elif is_ws(want):
+        sp = ws_id(want)
+    else:
+        hits = [s for s in spaces if s.get("name") == want]
+        if len(hits) > 1:
+            return die(f"{len(hits)} spaces are named {want!r}: pass its id (sp...)")
+        if hits:
+            sp = hits[0]["id"]
+        elif not new_space:
+            return die(f"no space named {want!r} in the document; to create one pass --new-space --folder <dir>")
+        elif not opts.get("--folder"):
+            return die("--new-space needs --folder <dir>")
+        else:
+            sp = space_id_for_name(want)
+            sp_name, sp_folder = want, opts["--folder"]
+
+    if sp not in by_id and not sp_name:
+        return die(f"space {sp} is not in the document and has no known name: pass --space <name> --new-space")
+    cur = by_id.get(sp)
+    if cur is not None:
+        if cur.get("name"):
+            sp_name = None
+        sp_folder = None
+    if cur is None and sp_folder is None:
+        sp_folder = t.get("cwd") or str(pathlib.Path.home())
+    if have.get("herdr.space") not in (None, "", sp):
+        return die(f"{name} already has herdr.space={have['herdr.space']}; not moved to {sp}")
+    shown_in = [
+        (s.get("id"), x.get("id"))
+        for s in spaces
+        for x in s.get("tabs") or []
+        if isinstance(x, dict) and hm.shows([{"tabs": [x]}], addr)
+    ]
+    if shown_in and shown_in[0][0] != sp:
+        return die(f"{name} is already shown in space {shown_in[0][0]}; not moved to {sp}")
+    tb = (
+        (shown_in[0][1] if shown_in else None)
+        or have.get("herdr.tab")
+        or "tb" + hashlib.sha256(f"hc-layout:{name}".encode()).hexdigest()[:32]
+    )
+    if (
+        not shown_in
+        and not have.get("herdr.tab")
+        and any(isinstance(x, dict) and x.get("id") == tb for s in spaces for x in s.get("tabs") or [])
+    ):
+        tb = "tb" + hashlib.sha256(f"hc-layout:{name}:{addr}".encode()).hexdigest()[:32]
+
+    print(f"hc-layout {name} ({addr}) -> space {sp}{' -- dry run, nothing written' if dry else ''}")
+    try:
+        ver, new, what = hm.doc_update(
+            lambda v: hm.layout_edit(v, addr, sp, sp_name, sp_folder, tb, name),
+            dry=dry,
+            root=root,
+        )
+        print(f"  document (version {ver}): {what}")
+        shown = next((s.get("name") for s in hm.doc_check(new) if s.get("id") == sp), None) or sp_name or sp
+        labels = {"herdr.space": sp, "herdr.tab": tb, "where": f"{shown} / {name}"}
+        if not dry:
+            hm.rpc("terminal.label", {"terminal": addr, "labels": labels})
+        print("  labels " + ", ".join(f"{k}={v}" for k, v in labels.items()))
+    except (RuntimeError, OSError, ValueError) as e:
+        return die(f"layout not written: {e}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""dorm: park idle hc agents and wake them later in the same conversation.
+
+Usage:
+  dorm ls                         list parked agents (name, parked_at, why, space)
+  dorm park <name> [--why TEXT] [--no-resume "<reason>"] [--dry-run]
+  dorm wake <name> [--dry-run]
+  dorm candidates [--json]        list idle/done orchestrators waiting solely on user decisions older than 3 days
+
+park: reads the live terminal (labels, argv, active Claude session), writes a record to
+$DORM_HOME/dorm.json, stops the terminal (hc kill, hc rm), and removes its standalone tab from
+the herdr-app document. Requires handoffs/<name>.resume.md (non-empty and no more than 60 minutes
+older than the last assistant message, unless --no-resume "<reason>" is supplied).
+
+wake: restarts the agent with its saved argv, swaps --resume <id> to the saved session id,
+restores its labels, and places its tab back into the saved Herdr space.
+"""
+import copy
+import datetime
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import sys
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import ORCH_ROLES, harness_home, lead_orchestrator, resolve_bin  # noqa: E402
+import hc_rpc as hm  # noqa: E402
+
+ROOT = harness_home("DORM_HOME")
+DORM = ROOT / "dorm.json"
+HC_BIN = resolve_bin("hc", "DORM_HC_BIN", ROOT)
+TICKET_BIN = resolve_bin("ticket", "DORM_TICKET_BIN", ROOT)
+NEVER = {lead_orchestrator(ROOT)}
+WAIT_DAYS = 3
+RESUME_LAG_MIN = 60
+TRANSCRIPT_TAIL = int(os.environ.get("DORM_TRANSCRIPT_TAIL") or 8 << 20)
+CLOSED = ("done", "backlog")
+
+
+def die(msg):
+    print(f"dorm: {msg}", file=sys.stderr)
+    return 1
+
+
+def now():
+    if os.environ.get("DORM_NOW"):
+        return os.environ["DORM_NOW"]
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def read_dorm():
+    try:
+        return json.loads(DORM.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"agents": {}}
+
+
+def write_dorm(d):
+    DORM.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DORM.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, DORM)
+
+
+def hc(*args, timeout=30):
+    return subprocess.run([HC_BIN, *args], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def hc_get(name):
+    r = hc("get", name, "--json")
+    if r.returncode != 0:
+        return None
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return None
+
+
+def session_of(t):
+    pid = (t.get("foreground") or {}).get("pid")
+    if not pid:
+        return None
+    sessions_dir = pathlib.Path(os.environ.get("DORM_CLAUDE_SESSIONS") or pathlib.Path.home() / ".claude" / "sessions")
+    try:
+        return json.loads((sessions_dir / f"{pid}.json").read_text(encoding="utf-8")).get("sessionId")
+    except (OSError, ValueError):
+        return None
+
+
+def tab_of(spaces, addr):
+    for s in spaces:
+        for tab in s.get("tabs") or []:
+            if isinstance(tab, dict) and hm.shows([{"tabs": [tab]}], addr):
+                return s, tab
+    return None, None
+
+
+def blocks(n):
+    if not isinstance(n, dict):
+        return []
+    if n.get("type") == "block":
+        return [n]
+    return [b for c in n.get("children") or [] for b in blocks(c)]
+
+
+def resume_argv(argv, sid):
+    """Build the resume argv, keeping wrapper flags and --model/--effort/--settings."""
+    if not sid:
+        return None
+    if "--resume" in argv:
+        return argv
+    i = next((k for k, x in enumerate(argv) if os.path.basename(x) == "claude"), None)
+    if i is None:
+        return None
+    base, rest = argv[: i + 1], argv[i + 1 :]
+    for flag in ("--model", "--effort", "--settings"):
+        if flag in rest and rest.index(flag) + 1 < len(rest):
+            base += [flag, rest[rest.index(flag) + 1]]
+    return base + ["--resume", sid]
+
+
+def last_assistant_at(sid):
+    """Epoch seconds of the last assistant message of session sid, or None."""
+    root = pathlib.Path(os.environ.get("DORM_CLAUDE_PROJECTS") or pathlib.Path.home() / ".claude" / "projects")
+    best = None
+    try:
+        files = list(root.glob(f"*/{sid}.jsonl"))
+    except OSError:
+        return None
+
+    def stamp(raw):
+        if b'"assistant"' not in raw:
+            return None
+        try:
+            r = json.loads(raw)
+            if r.get("type") != "assistant" or not r.get("timestamp"):
+                return None
+            return datetime.datetime.fromisoformat(str(r["timestamp"]).replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    for f in files:
+        found = None
+        try:
+            with f.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - TRANSCRIPT_TAIL))
+                lines = fh.read().split(b"\n")
+                if size > TRANSCRIPT_TAIL:
+                    lines = lines[1:]
+                for raw in reversed(lines):
+                    found = stamp(raw)
+                    if found is not None:
+                        break
+                if found is None and size > TRANSCRIPT_TAIL:
+                    fh.seek(0)
+                    for raw in fh:
+                        found = stamp(raw) or found
+        except OSError:
+            continue
+        if found is not None:
+            best = found if best is None else max(best, found)
+    return best
+
+
+def resume_state(name, sid):
+    """-> (state, note): state is ok | missing | empty | stale."""
+    f = ROOT / "handoffs" / f"{name}.resume.md"
+    try:
+        if not f.is_file():
+            return "missing", None
+        if not f.read_text(encoding="utf-8", errors="replace").strip():
+            return "empty", None
+        mtime = f.stat().st_mtime
+    except OSError:
+        return "missing", None
+    last = last_assistant_at(sid)
+    if last is None:
+        return "ok", "  note: transcript unreadable; verified resume file exists and is non-empty (freshness unchecked)"
+    lag = (last - mtime) / 60
+    if lag > RESUME_LAG_MIN:
+        return "stale", f"resume file is {int(lag)} minutes older than the last assistant reply (limit {RESUME_LAG_MIN}m)"
+    return "ok", None
+
+
+RESUME_WORDS = {
+    "missing": "missing resume file",
+    "empty": "empty resume file",
+    "stale": "stale resume file",
+}
+
+
+def resume_refusal(name, state, note):
+    f = ROOT / "handoffs" / f"{name}.resume.md"
+    return (
+        f"{name}: {RESUME_WORDS[state]}{': ' + note if note else ''}; cannot park.\n"
+        f"  Ask {name} to write or update {f}\n"
+        f"  Required sections: current state, next step, unpushed commits, files to read first.\n"
+        f"  If a resume file is genuinely unnecessary (e.g., throwaway test agent): "
+        f'dorm park {name} --no-resume "<reason>"'
+    )
+
+
+def park(name, why, dry, no_resume=None):
+    d = read_dorm()
+    t = hc_get(name)
+    if not t or t.get("state") != "live":
+        return die(f"{name} is not a live hc terminal")
+    addr = t["address"]
+    status = t.get("status")
+    status = status.get("state") if isinstance(status, dict) else status
+    if status in ("working", "blocked"):
+        return die(f"{name} is {status}; park only an idle agent")
+    sid = session_of(t)
+    argv = resume_argv(list(t.get("argv") or []), sid)
+    if not argv:
+        return die(f"{name}: no Claude session or no --resume in its argv; park it by hand")
+    rstate, rnote = resume_state(name, sid)
+    if rstate != "ok" and no_resume is None:
+        return die(resume_refusal(name, rstate, rnote))
+    skipped = {"reason": no_resume, "state": rstate} if rstate != "ok" else None
+    spaces = hm.doc_check(hm.rpc("doc.get", {"name": hm.LAYOUT_DOC}).get("value"))
+    sp, tab = tab_of(spaces, addr)
+    rec = {
+        "name": name,
+        "parked_at": now(),
+        "why": why or "",
+        "address": addr,
+        "session_id": sid,
+        "cwd": t.get("cwd"),
+        "argv": argv,
+        "labels": t.get("labels") or {},
+        "space": {"id": sp.get("id"), "name": sp.get("name"), "folder": sp.get("folder")} if sp else None,
+        "tab": {"id": tab.get("id"), "name": tab.get("name")} if tab else None,
+    }
+    print(f"dorm park {name} ({addr}) session {sid}{' -- dry run' if dry else ''}")
+    print(f"  space {rec['space'] and rec['space']['name']} tab {rec['tab'] and rec['tab']['name']}")
+    if skipped:
+        rec["no_resume"] = skipped
+        print(f"  no resume file ({skipped['state']}): {skipped['reason']}")
+    elif rnote:
+        print(rnote)
+    if dry:
+        return 0
+    d.setdefault("agents", {})[name] = rec
+    entry = {"at": rec["parked_at"], "park": name, "session_id": sid}
+    if skipped:
+        entry["no_resume"] = skipped
+    d.setdefault("log", []).append(entry)
+    write_dorm(d)
+    hc("kill", addr)
+    for _ in range(20):
+        k = hc_get(addr)
+        if not k or k.get("state") != "live":
+            break
+        time.sleep(0.5)
+    else:
+        return die(f"{name} did not end after hc kill; record kept, layout untouched")
+    hc("rm", addr)
+
+    def edit(value):
+        v = copy.deepcopy(value) if isinstance(value, dict) else {}
+        sps = copy.deepcopy(hm.doc_check(value))
+        for s in sps:
+            keep = []
+            for x in s.get("tabs") or []:
+                bs = blocks(x.get("root")) if isinstance(x, dict) else []
+                if bs and all((b.get("content") or {}).get("terminal") == addr for b in bs):
+                    continue
+                keep.append(x)
+            if len(keep) != len(s.get("tabs") or []):
+                s["tabs"] = keep
+                v["spaces"] = sps
+                return v, f"tab removed from {s.get('name') or s.get('id')}"
+        return value, "no tab of its own in the document"
+
+    try:
+        _, _, what = hm.doc_update(edit, root=ROOT)
+        print(f"  layout: {what}")
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"  layout not changed: {e}")
+    print("  parked")
+    return 0
+
+
+def wake(name, dry):
+    d = read_dorm()
+    rec = d.get("agents", {}).get(name)
+    if not rec:
+        return die(f"{name} is not in the dorm (dorm ls)")
+    t = hc_get(name)
+    if t and t.get("state") == "live":
+        return die(f"{name} is already live ({t.get('address')})")
+    argv = list(rec["argv"])
+    i = argv.index("--resume")
+    argv[i + 1] = rec["session_id"]
+    labels = {k: v for k, v in rec["labels"].items() if k not in ("herdr.seen",)}
+    cmd = [HC_BIN, "run", "--bg", "--json", "--name", name, "--cwd", rec["cwd"], "--outlive-parent", "--no-parent"]
+    for k, v in labels.items():
+        cmd += ["--label", f"{k}={v}"]
+    cmd += ["--", *argv]
+    print(f"dorm wake {name} session {rec['session_id']}{' -- dry run' if dry else ''}")
+    if dry:
+        print("  " + " ".join(cmd[:12]) + " ...")
+        return 0
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return die(f"hc run failed: {r.stderr.strip()}")
+    try:
+        addr = json.loads(r.stdout).get("address")
+    except ValueError:
+        addr = None
+    addr = addr or (hc_get(name) or {}).get("address")
+    if not addr:
+        return die("started, but no address came back; check hc ls")
+    print(f"  started {addr}")
+    sp = rec.get("space") or {}
+    tb = (rec.get("tab") or {}).get("id") or labels.get("herdr.tab") or "tb" + secrets.token_hex(16)
+    if sp.get("id"):
+        try:
+            _, _, what = hm.doc_update(
+                lambda v: hm.layout_edit(v, addr, sp["id"], sp.get("name"), sp.get("folder"), tb, name),
+                root=ROOT,
+            )
+            print(f"  layout: {what}")
+        except (RuntimeError, OSError, ValueError) as e:
+            print(f"  layout not written: {e}; run hc-layout {name}")
+    d["agents"].pop(name, None)
+    d.setdefault("log", []).append({"at": now(), "wake": name, "address": addr, "session_id": rec["session_id"]})
+    write_dorm(d)
+    print("  awake")
+    return 0
+
+
+def candidates(as_json):
+    """List live idle/done orchestrators waiting solely on user decisions older than WAIT_DAYS days."""
+    try:
+        roles = json.loads((ROOT / "roles.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        roles = {}
+    orchs = {
+        n
+        for n, r in roles.items()
+        if isinstance(r, dict) and r.get("role") in ORCH_ROLES and not r.get("retired") and not r.get("parent") and n not in NEVER
+    }
+    parked = set(read_dorm().get("agents") or {})
+    r = hc("ls", "--json")
+    try:
+        live = {t.get("name") for t in json.loads(r.stdout)["terminals"] if t.get("state", "live") == "live"}
+    except (ValueError, KeyError, TypeError):
+        return die(f"hc ls failed (exit {r.returncode})")
+    p = subprocess.run([TICKET_BIN, "ls", "--json"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    try:
+        tickets = json.loads(p.stdout)
+    except ValueError:
+        return die(f"ticket ls failed (exit {p.returncode})")
+    ref = datetime.datetime.fromisoformat(now())
+    rows = []
+    for name in sorted(orchs & live - parked):
+        open_ = [t for t in tickets if t.get("owner") == name and t.get("status") not in CLOSED]
+        if not open_:
+            continue
+        waits = []
+        for t in open_:
+            try:
+                since = datetime.datetime.fromisoformat(t.get("waitingSince") or "")
+            except ValueError:
+                since = None
+            if (
+                not (t.get("needsUser") or t.get("status") == "waiting_user")
+                or since is None
+                or ref - since <= datetime.timedelta(days=WAIT_DAYS)
+            ):
+                break
+            waits.append({"id": t["id"], "days": (ref - since).days})
+        else:
+            st = (hc_get(name) or {}).get("status")
+            st = st.get("state") if isinstance(st, dict) else st
+            if st in ("idle", "done"):
+                rows.append({"name": name, "status": st, "waiting": waits})
+    if as_json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("no candidates")
+        return 0
+    for c in rows:
+        ids = ", ".join(f"{w['id']} ({w['days']}d)" for w in c["waiting"])
+        print(f"{c['name']:20} {c['status']:5} waiting only on: {ids}")
+        print(f"  dorm park {c['name']} --why \"waiting on user decision: {', '.join(w['id'] for w in c['waiting'])}\"")
+    return 0
+
+
+def ls():
+    d = read_dorm()
+    a = d.get("agents", {})
+    if not a:
+        print("dorm is empty")
+        return 0
+    for n, r in sorted(a.items()):
+        print(f"{n:20} {r['parked_at'][:16]}  {(r.get('space') or {}).get('name') or '-':34} {r.get('why') or ''}")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    cmd, words = argv[0], argv[1:]
+    dry = "--dry-run" in words
+    why, no_resume, rest, k = None, None, [], 0
+    while k < len(words):
+        w = words[k]
+        if w == "--why":
+            why = words[k + 1] if k + 1 < len(words) else ""
+            k += 1
+        elif w == "--no-resume":
+            if cmd != "park":
+                return die("--no-resume goes with park")
+            no_resume = words[k + 1].strip() if k + 1 < len(words) else ""
+            if not no_resume or no_resume.startswith("--"):
+                return die('--no-resume requires a reason: dorm park <name> --no-resume "<reason>"')
+            k += 1
+        elif w != "--dry-run":
+            rest.append(w)
+        k += 1
+    if cmd == "ls":
+        return ls()
+    if cmd == "candidates":
+        return candidates("--json" in rest)
+    if cmd in ("park", "wake") and len(rest) == 1:
+        return park(rest[0], why, dry, no_resume) if cmd == "park" else wake(rest[0], dry)
+    return die("see --help")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

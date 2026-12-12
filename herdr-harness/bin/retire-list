@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""retire-list: list live hc terminals whose assigned tickets are all closed.
+
+Read-only: closes nothing and writes nothing.
+
+Usage:
+  retire-list [--json] [--days N]
+
+A terminal is listed under allTicketsClosed when it is not an orchestrator,
+owns at least one ticket, and every owned ticket is done or archived.
+Terminals with no tickets are listed separately under noTicket for lead review.
+"""
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import ORCH_ROLES, harness_home, hc_core_up, resolve_bin  # noqa: E402
+
+CLOSED = {"done", "archived"}
+
+
+def _parse_iso(ts):
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return dt
+    except ValueError:
+        return None
+
+
+def _fmt_hc_status(status):
+    if isinstance(status, dict):
+        return str(status.get("state") or status.get("status") or "-")
+    if status is None:
+        return "-"
+    return str(status)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="retire-list",
+        description="List live hc terminals whose tickets are all closed (read-only).",
+    )
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=0,
+        metavar="N",
+        help="Only include workers whose last ticket closed at least N days ago (default: 0)",
+    )
+    args = parser.parse_args(argv)
+    if args.days < 0:
+        parser.error("--days must be >= 0")
+
+    root = harness_home()
+    hc_bin = resolve_bin("hc", root=root)
+    if not hc_core_up():
+        sys.exit("retire-list: hc core socket does not answer (not starting a core)")
+
+    try:
+        p = subprocess.run([hc_bin, "ls", "--json"], capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        sys.exit(f"retire-list: failed to run {hc_bin}: {e}")
+    if p.returncode != 0:
+        sys.exit(f"retire-list: hc ls failed: {p.stderr.strip()[:200]}")
+    try:
+        d = json.loads(p.stdout)
+    except ValueError as e:
+        sys.exit(f"retire-list: invalid JSON from hc ls: {e}")
+    terms = d if isinstance(d, list) else d.get("terminals") or next((v for v in d.values() if isinstance(v, list)), [])
+
+    try:
+        roles = json.loads((root / "roles.json").read_text(encoding="utf-8"))
+        if not isinstance(roles, dict):
+            roles = {}
+    except (OSError, ValueError):
+        roles = {}
+
+    tickets = {}
+    tasks_path = root / "tasks" / "tasks.jsonl"
+    try:
+        lines = tasks_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("kind") != "ticket":
+            continue
+        t = tickets.setdefault(e.get("id"), {})
+        for k, v in (e.get("set") or {}).items():
+            if v is None:
+                t.pop(k, None)
+            else:
+                t[k] = v
+        t["at"] = e.get("at")
+
+    by_owner = {}
+    for tid, t in tickets.items():
+        by_owner.setdefault(t.get("owner"), []).append((tid, t))
+
+    now_dt = datetime.datetime.now().astimezone()
+    rows, no_ticket = [], []
+    for term in terms:
+        if not isinstance(term, dict):
+            continue
+        name = term.get("name")
+        r = roles.get(name) if isinstance(roles.get(name), dict) else {}
+        if not name or r.get("role") in ORCH_ROLES:
+            continue
+        mine = by_owner.get(name, [])
+        if not mine:
+            no_ticket.append({"name": name, "lead": r.get("parent"), "hc": _fmt_hc_status(term.get("status"))})
+        elif all(t.get("status") in CLOSED for _, t in mine):
+            last_done = max((t.get("at") or "") for _, t in mine)
+            if args.days > 0:
+                dt = _parse_iso(last_done)
+                if dt is None or (now_dt - dt) < datetime.timedelta(days=args.days):
+                    continue
+            rows.append(
+                {
+                    "name": name,
+                    "lead": r.get("parent"),
+                    "hc": _fmt_hc_status(term.get("status")),
+                    "tickets": len(mine),
+                    "lastDone": last_done,
+                    "address": term.get("address"),
+                }
+            )
+    rows.sort(key=lambda x: x["lastDone"])
+    if args.json:
+        print(
+            json.dumps(
+                {"terminals": len(terms), "allTicketsClosed": rows, "noTicket": no_ticket},
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return 0
+
+    print(f"live terminals: {len(terms)}; workers with all tickets closed: {len(rows)}; no tickets: {len(no_ticket)}")
+    for x in rows:
+        print(
+            f"  {x['name']:<22} lead={x['lead'] or '?':<18} "
+            f"tickets={x['tickets']:>2}  last_done={x['lastDone'][:16] or '-':<16}  hc={x['hc']}"
+        )
+    if no_ticket:
+        print(
+            "no tickets (check with lead before retiring): "
+            + ", ".join(f"{x['name']} ({x['hc']})" for x in no_ticket)
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

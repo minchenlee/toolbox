@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+"""hc-move: move one idle herdr Claude agent into hc (herdr-core), keeping its conversation.
+
+Usage:
+  hc-move <agent> --dry-run      print checks, saved record, and planned steps
+  hc-move <agent> --go           execute the migration (run from outside the target agent)
+    [--ok-ticket] [--ok-cron]    override ticket-waiting / CronCreate checks
+  hc-move --rollback <agent>     print rollback commands from the saved record
+  hc-move --repair-layout [--dry-run]
+                                 reconcile Herdr app document spaces/tabs for moved agents
+  hc-move --layout <agent> [--dry-run]
+                                 place an already-moved hc terminal into the Herdr app layout
+
+Checks:
+  - Target agent is idle/done in herdr, has no dialog on screen, no waiting ticket,
+    no CronCreate tasks, optional slotq idle, no pending ctx-restart flag.
+  - Session id, live process, and transcript exist; hc core socket answers with clean env.
+  - Records migration under $HERDR_HARNESS_HOME/coord/hc-move.jsonl.
+"""
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import default_model, harness_home, resolve_bin  # noqa: E402
+from hc_rpc import (  # noqa: E402
+    ENV_KEEP,
+    LAYOUT_DOC,
+    doc_check,
+    doc_update,
+    hc_cmd,
+    hc_core_up,
+    hc_json,
+    layout_edit,
+    rpc,
+    run_cmd as run,
+)
+
+HOME = pathlib.Path.home()
+ROOT = harness_home()
+RECORDS = ROOT / "coord" / "hc-move.jsonl"
+HC_BIN = resolve_bin("hc", root=ROOT)
+HERDR_BIN = resolve_bin("herdr", root=ROOT)
+HERDR_SEND_BIN = resolve_bin("herdr-send", root=ROOT)
+TICKET_BIN = resolve_bin("ticket", root=ROOT)
+SLOTQ_BIN = resolve_bin("slotq", root=ROOT)
+PS_BIN = resolve_bin("ps", root=ROOT)
+
+HC_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+DIALOG_RE = re.compile(r"Do you want to|Enter to confirm|Esc to cancel|❯ 1\.|\(y/n\)", re.I)
+VALUE_FLAGS = {
+    "--model",
+    "--permission-mode",
+    "--effort",
+    "--add-dir",
+    "--settings",
+    "--agent",
+    "--fallback-model",
+    "--mcp-config",
+    "--append-system-prompt",
+    "--allowedTools",
+    "--disallowedTools",
+}
+BOOL_FLAGS = {"--dangerously-skip-permissions", "--verbose", "--strict-mcp-config", "--ide", "--chrome"}
+DROP_WITH_VALUE = {"--resume", "-r", "--session-id", "--name", "-n"}
+DROP_BOOL = {"--continue", "-c"}
+RUNTIME_KEEP = ["SSH_AUTH_SOCK", "HC_SESSION", "HC_SCOPE", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"]
+ENV_FILTER = (
+    'exec /usr/bin/env -i "TERM=${TERM:-xterm-256color}" '
+    + " ".join(f'${{{k}+"{k}=${k}"}}' for k in RUNTIME_KEEP)
+    + ' "$@"'
+)
+DEFAULT_MODEL = default_model(ROOT)
+BAD_ENV_EXACT = {"CLAUDECODE", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID"}
+
+
+def bad_env_name(n):
+    return n in BAD_ENV_EXACT or n.startswith("CLAUDE_CODE_") or "API_KEY" in n
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def core_pids():
+    """Return {pid: 'core'|'holder'} for processes holding this hc session's sockets."""
+    sess = os.environ.get("HC_SESSION") or "default"
+    base = pathlib.Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")
+    d = str(base / "herdr-core" / sess) + "/"
+    lsof_bin = shutil.which("lsof")
+    if not lsof_bin:
+        return {}
+    rc, out, _ = run([lsof_bin, "-nP", "-U", "-F", "pn"], 20)
+    pids, pid = {}, None
+    for line in out.splitlines() if rc in (0, 1) else []:
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+        elif line.startswith("n") and pid and line[1:].startswith(d):
+            role = "holder" if ".holder." in line else "core"
+            if pids.get(pid) != "core":
+                pids[pid] = role
+    return pids
+
+
+def env_names(pid):
+    """Return environment variable names of `pid` (dropping values), or None if unreadable."""
+    if sys.platform.startswith("linux"):
+        try:
+            raw = pathlib.Path(f"/proc/{int(pid)}/environ").read_bytes()
+        except (OSError, ValueError):
+            return None
+        names = []
+        for entry in raw.split(b"\0"):
+            if entry:
+                names.append(entry.split(b"=", 1)[0].decode("utf-8", "replace"))
+        return names
+    if sys.platform == "darwin":
+        import ctypes
+        import ctypes.util
+        import struct
+
+        try:
+            libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+            mib = (ctypes.c_int * 3)(1, 49, int(pid))
+            size = ctypes.c_size_t(0)
+            if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+                return None
+            buf = ctypes.create_string_buffer(size.value)
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                return None
+            raw = buf.raw[: size.value]
+            argc = struct.unpack_from("i", raw)[0]
+            pos = raw.index(b"\0", 4)
+            while pos < len(raw) and raw[pos] == 0:
+                pos += 1
+            names = []
+            for e in raw[pos:].split(b"\0")[argc:]:
+                if not e:
+                    break
+                names.append(e.split(b"=", 1)[0].decode("utf-8", "replace"))
+            return names
+        except (OSError, ValueError, struct.error):
+            return None
+    return None
+
+
+def core_env_check():
+    pids = core_pids()
+    if not any(r == "core" for r in pids.values()):
+        return False, "core process not found (lsof)"
+    bad = []
+    for pid, role in sorted(pids.items()):
+        names = env_names(pid)
+        if names is None or not {"HOME", "PATH"} & set(names):
+            bad.append(f"{role} pid {pid}: environment unreadable")
+            continue
+        hits = sorted({n for n in names if bad_env_name(n)})
+        if hits:
+            bad.append(f"{role} pid {pid}: {', '.join(hits)}")
+    seen = ", ".join(f"{r} pid {p}" for p, r in sorted(pids.items()))
+    if not any(r == "holder" for r in pids.values()):
+        seen += "; no holder yet (hc-move's own hc calls use the clean environment)"
+    return not bad, "; ".join(bad) if bad else "clean: " + seen
+
+
+def herdr_agent(name):
+    rc, out, _ = run([HERDR_BIN, "agent", "get", name])
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)["result"]["agent"]
+    except (ValueError, KeyError):
+        return None
+
+
+def session_proc(sid):
+    for f in (HOME / ".claude/sessions").glob("*.json"):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if d.get("sessionId") != sid:
+            continue
+        pid = d.get("pid") or int(f.stem)
+        rc, out, _ = run([PS_BIN, "-o", "args=", "-p", str(pid)])
+        if rc == 0 and out.strip():
+            return pid, out.strip()
+    return None, None
+
+
+def keep_flags(args):
+    words = args.split()
+    if words and os.path.basename(words[0]) in ("claude", "node"):
+        words = words[1:]
+    if words and words[0].endswith("cli.js"):
+        words = words[1:]
+    kept, dropped, i = [], [], 0
+    while i < len(words):
+        w = words[i]
+        flag, eq, val = w.partition("=")
+        if flag in VALUE_FLAGS:
+            if eq:
+                kept += [flag, val]
+                i += 1
+            elif i + 1 < len(words):
+                kept += [flag, words[i + 1]]
+                i += 2
+            else:
+                dropped.append(w)
+                i += 1
+        elif w in BOOL_FLAGS:
+            kept.append(w)
+            i += 1
+        elif flag in DROP_WITH_VALUE:
+            i += 1 if eq else 2
+        elif w in DROP_BOOL:
+            i += 1
+        else:
+            dropped.append(w)
+            i += 1
+    return kept, dropped
+
+
+def transcript_of(cwd, sid):
+    hits = list((HOME / ".claude/projects").glob(f"*/{sid}.jsonl"))
+    return str(hits[0]) if hits else None
+
+
+def roles():
+    try:
+        r = json.loads((ROOT / "roles.json").read_text(encoding="utf-8"))
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+class Plan:
+    def __init__(self, name):
+        self.name, self.checks, self.rec, self.env_detail = name, [], {}, None
+
+    def check(self, label, ok, detail=""):
+        waive = {
+            "no ticket waiting on the owner for it": "--ok-ticket",
+            "no session scheduled tasks (CronCreate in transcript)": "--ok-cron",
+        }.get(label)
+        if not ok and waive and waive in sys.argv:
+            ok, detail = True, f"{detail} -- waived by {waive} (owner OK)"
+        self.checks.append((label, ok, detail))
+
+    @property
+    def ok(self):
+        return all(ok for _, ok, _ in self.checks)
+
+
+def _bin_available(cmd):
+    if os.path.sep in cmd:
+        return os.path.isfile(cmd) and os.access(cmd, os.X_OK)
+    return shutil.which(cmd) is not None
+
+
+def gather(name):
+    p = Plan(name)
+    p.check("hc name format (a-z 0-9 - _, <=32)", bool(HC_NAME_RE.match(name)), name)
+    a = herdr_agent(name)
+    p.check("herdr agent exists", a is not None, "herdr agent get failed")
+    if not a:
+        return p
+    st = a.get("agent_status")
+    p.check("herdr status idle or done", st in ("idle", "done"), f"status {st}")
+    p.check("agent kind claude", a.get("agent") == "claude", f"kind {a.get('agent')}")
+    rc, screen, _ = run([HERDR_BIN, "agent", "read", name, "--source", "visible", "--lines", "15"])
+    tail = "\n".join(screen.splitlines()[-15:]) if rc == 0 else ""
+    p.check(
+        "no dialog on screen",
+        rc == 0 and not DIALOG_RE.search(tail),
+        "screen unreadable" if rc != 0 else "dialog text on screen",
+    )
+    rc, out, _ = run([TICKET_BIN, "ls", "--needs-user", "--json"])
+    try:
+        waiting = [t["id"] for t in json.loads(out) if t.get("owner") == name] if rc == 0 else None
+    except (ValueError, TypeError, KeyError):
+        waiting = None
+    p.check(
+        "no ticket waiting on the owner for it",
+        waiting == [],
+        "ticket ls failed" if waiting is None else ", ".join(waiting),
+    )
+    if _bin_available(SLOTQ_BIN):
+        rc, out, _ = run([SLOTQ_BIN, "status", "--json"])
+        try:
+            jobs = (
+                [
+                    j
+                    for pool in json.loads(out)["pools"]
+                    for j in pool.get("running", []) + pool.get("waiting", [])
+                    if (j.get("who") if isinstance(j, dict) else None) == name
+                ]
+                if rc == 0
+                else None
+            )
+        except (ValueError, KeyError, TypeError):
+            jobs = None
+        p.check("no slotq job for it", jobs == [], "slotq status failed" if jobs is None else json.dumps(jobs)[:200])
+    else:
+        p.check("no slotq job for it", True, "slotq not installed (skipped)")
+    flag = ROOT / "messages/ctx-restart" / f"{name}.json"
+    try:
+        fstate = json.loads(flag.read_text(encoding="utf-8")).get("state") if flag.exists() else None
+    except (OSError, ValueError):
+        fstate = "unreadable"
+    p.check("no pending ctx-restart flag", fstate in (None, "done"), f"flag state {fstate}")
+    sid = (a.get("agent_session") or {}).get("value")
+    p.check("session id known", bool(sid), "herdr gives no agent_session")
+    pid, args = session_proc(sid) if sid else (None, None)
+    p.check("its Claude process found", bool(pid), "no ~/.claude/sessions entry with a live pid")
+    flags, dropped = keep_flags(args) if args else ([], [])
+    model_added = "--model" not in flags
+    if model_added:
+        flags += ["--model", DEFAULT_MODEL]
+    tr = transcript_of(a.get("cwd"), sid) if sid else None
+    p.check("transcript found", bool(tr), "no ~/.claude/projects/*/<session>.jsonl")
+    if tr:
+        try:
+            txt = pathlib.Path(tr).read_text(encoding="utf-8", errors="ignore")
+            nc, nd = txt.count('"name":"CronCreate"'), txt.count('"name":"CronDelete"')
+        except OSError:
+            nc = nd = -1
+        p.check(
+            "no session scheduled tasks (CronCreate in transcript)",
+            nc == 0,
+            "transcript unreadable" if nc < 0 else f"CronCreate x{nc}, CronDelete x{nd}; owner decides",
+        )
+    up = hc_core_up()
+    p.check(f"hc core {os.environ.get('HC_SESSION') or 'default'} is running", up, "socket does not answer")
+    hc_parent = None
+    r = roles().get(name)
+    r = r if isinstance(r, dict) else {}
+    parent = r.get("parent")
+    if up:
+        ok, detail = core_env_check()
+        p.check(
+            "hc core environment clean (names only: no CLAUDECODE, CLAUDE_CODE_*, HERDR_*, *API_KEY*)",
+            ok,
+            detail,
+        )
+        p.env_detail = detail
+        rc, d = hc_json("ls", hc_bin=HC_BIN)
+        names = {t.get("name") for t in (d or {}).get("terminals", [])} if rc == 0 else None
+        p.check(
+            "name free in hc",
+            names is not None and name not in names,
+            "hc ls failed" if names is None else "taken",
+        )
+        if parent and names and parent in names:
+            hc_parent = parent
+    hs_ok = False
+    if _bin_available(HERDR_SEND_BIN):
+        rc_hs, _, _ = run([HERDR_SEND_BIN, "--help"], timeout=5)
+        hs_ok = rc_hs == 0
+    p.check("herdr-send is available", hs_ok, HERDR_SEND_BIN if hs_ok else "not executable")
+    sp_label, sp_folder = herdr_space_info(a.get("workspace_id")) if a.get("workspace_id") else (None, None)
+    p.rec = {
+        "name": name,
+        "at": now(),
+        "state": "saved",
+        "session_id": sid,
+        "cwd": a.get("cwd"),
+        "foreground_cwd": a.get("foreground_cwd"),
+        "flags": flags,
+        "dropped": dropped,
+        "ps_args": args,
+        "pid": pid,
+        "transcript": tr,
+        "role": r.get("role") or name.rsplit("-", 1)[-1],
+        "parent": parent,
+        "hc_parent": hc_parent,
+        "herdr": {
+            "workspace": a.get("workspace_id"),
+            "tab": a.get("tab_id"),
+            "pane": a.get("pane_id"),
+            "terminal": a.get("terminal_id"),
+            "space_label": sp_label,
+            "space_folder": sp_folder,
+        },
+        "hc_session": os.environ.get("HC_SESSION") or "default",
+        "model_added": model_added,
+    }
+    return p
+
+
+def layout_ids(rec):
+    h = rec.get("herdr") or {}
+    sp = "sp" + hashlib.sha256(f"herdr-workspace:{h.get('workspace')}".encode()).hexdigest()[:32]
+    tb = "tb" + hashlib.sha256(f"herdr-tab:{h.get('tab')}".encode()).hexdigest()[:32]
+    return sp, tb
+
+
+def herdr_space_info(ws):
+    rc, out, _ = run([HERDR_BIN, "workspace", "get", ws])
+    try:
+        label = json.loads(out)["result"]["workspace"].get("label") if rc == 0 else None
+    except (ValueError, KeyError, TypeError):
+        label = None
+    folder = None
+    rc, out, _ = run([HERDR_BIN, "tab", "list"])
+    rc2, out2, _ = run([HERDR_BIN, "pane", "list"])
+    try:
+        tabs = sorted(
+            (x for x in json.loads(out)["result"]["tabs"] if x.get("workspace_id") == ws),
+            key=lambda x: x.get("number") or 0,
+        )
+        panes = json.loads(out2)["result"]["panes"]
+        for tab in tabs:
+            ps = [x for x in panes if x.get("tab_id") == tab.get("tab_id") and x.get("cwd")]
+            if ps:
+                folder = ps[0]["cwd"]
+                break
+    except (ValueError, KeyError, TypeError):
+        pass
+    return label, folder
+
+
+def layout_plan(rec):
+    sp, tb = layout_ids(rec)
+    h = rec.get("herdr") or {}
+    return {
+        "space": sp,
+        "tab": tb,
+        "space_name": h.get("space_label") or h.get("workspace") or "",
+        "space_folder": h.get("space_folder") or rec.get("cwd") or str(HOME),
+        "tab_name": rec["name"],
+    }
+
+
+def layout_register(rec, addr, dry=False):
+    lp = layout_plan(rec)
+    out = []
+    labels = {"herdr.space": lp["space"], "herdr.tab": lp["tab"]}
+    ver, new, what = doc_update(
+        lambda val: layout_edit(val, addr, lp["space"], lp["space_name"], lp["space_folder"], lp["tab"], lp["tab_name"]),
+        dry=dry,
+        root=ROOT,
+    )
+    out.append(f"document (version {ver}): {what}")
+    space_name = lp["space_name"]
+    for s in doc_check(new):
+        if s.get("id") == lp["space"]:
+            space_name = s.get("name") or space_name
+    labels["where"] = f"{space_name} / {lp['tab_name']}"
+    if not dry:
+        rpc("terminal.label", {"terminal": addr, "labels": labels})
+    out.append("labels " + ", ".join(f"{k}={v}" for k, v in labels.items()))
+    return out
+
+
+def hc_run_argv(rec):
+    argv = [HC_BIN, "run", "--bg", "--name", rec["name"], "--cwd", rec["cwd"], "--outlive-parent"]
+    argv += ["--parent", rec["hc_parent"]] if rec.get("hc_parent") else ["--no-parent"]
+    argv += [
+        "--label",
+        f"role={rec['role']}",
+        "--label",
+        f"parent={rec.get('parent') or 'none'}",
+        "--label",
+        f"moved-from={rec['herdr']['pane']}",
+    ]
+    sp, tb = layout_ids(rec)
+    argv += ["--label", f"herdr.space={sp}", "--label", f"herdr.tab={tb}"]
+    keep = [f"{k}={os.environ[k]}" for k in ENV_KEEP if os.environ.get(k)]
+    claude = shutil.which("claude") or "claude"
+    argv += [
+        "--",
+        "/bin/sh",
+        "-c",
+        ENV_FILTER,
+        "hc-move-env",
+        *keep,
+        claude,
+        "--resume",
+        rec["session_id"],
+        *rec["flags"],
+    ]
+    return argv
+
+
+def rollback_argv(rec):
+    return [
+        [HC_BIN, "kill", rec["name"]],
+        [
+            HERDR_BIN,
+            "agent",
+            "start",
+            rec["name"],
+            "--kind",
+            "claude",
+            "--pane",
+            rec["herdr"]["pane"],
+            "--",
+            "--resume",
+            rec["session_id"],
+            *rec["flags"],
+        ],
+    ]
+
+
+def note_msg(name):
+    return (
+        f"[hc-move] You are being migrated to hc (herdr-core). Write a 3-line handoff note at "
+        f"{ROOT / 'handoffs' / (name + '.note.md')} (use this exact path, not a repo-local handoffs/ folder) "
+        f'with "Next step: ...", "Files in progress: ...", and "Unpushed commits: ...". '
+        f"Stop once written; do not start new work."
+    )
+
+
+def moved_notice(name, addr, where):
+    return (
+        f"[hc-move] {name} moved to hc (address {addr}, {where}). "
+        f"Conversation and worktree preserved. No reply needed; continue your work if any, otherwise stay idle."
+    )
+
+
+def where_of(rec):
+    lp = layout_plan(rec)
+    return f"{lp['space_name'] or '?'} / {lp['tab_name']}"
+
+
+def steps(rec):
+    q = shlex.join
+    n = rec["name"]
+    return [
+        ("1 checks", "(above)"),
+        ("2 save record", f"append to {RECORDS}"),
+        (
+            "3 ask for the note",
+            q([HERDR_SEND_BIN, n, "--kind", "request", note_msg(n)])
+            + f"\n      wait: herdr status idle/done again and handoffs/{n}.note.md newer than the ask (max 15 min)",
+        ),
+        (
+            "4 stop in herdr",
+            q([HERDR_BIN, "agent", "prompt", rec["herdr"]["pane"], "/exit"])
+            + f"\n      wait: pid {rec['pid']} ends (max 60 s); the tab {rec['herdr']['tab']} stays",
+        ),
+        ("5 start in hc", q(hc_run_argv(rec))),
+        (
+            "5b layout",
+            "herdr-app document: space {space} \"{space_name}\" (folder {space_folder}) gets tab {tab} "
+            "\"{tab_name}\" showing the new address; labels herdr.space, herdr.tab, where".format(**layout_plan(rec)),
+        ),
+        (
+            "6 verify",
+            f"hc get {n} (live, status reported within 90 s); "
+            + q([HERDR_SEND_BIN, n, "--kind", "notice", moved_notice(n, "<new-address>", where_of(rec))])
+            + f" -> exit 0/3 and {rec['transcript']} grows;\n      then "
+            + q([HERDR_BIN, "tab", "rename", rec["herdr"]["tab"] or "?", f"moved-{n}"])
+            + "; append state moved",
+        ),
+    ]
+
+
+def append(rec):
+    RECORDS.parent.mkdir(parents=True, exist_ok=True)
+    with open(RECORDS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def print_plan(p):
+    print(f"hc-move {p.name}: checks")
+    for label, ok, detail in p.checks:
+        print(f"  {'PASS' if ok else 'FAIL'}  {label}{'' if ok or not detail else '  -- ' + detail}")
+    if p.rec:
+        print("\nrecord (saved to coord/hc-move.jsonl in step 2):")
+        print(json.dumps(p.rec, ensure_ascii=False, indent=1))
+        if p.env_detail:
+            print(f"  core environment: {p.env_detail}")
+        if p.rec.get("model_added"):
+            print(f"  note: no --model in its start args: --model {DEFAULT_MODEL} added")
+        if p.rec.get("dropped"):
+            print(f"  note: dropped from ps args (not known flags): {' '.join(p.rec['dropped'])}")
+        if not p.rec.get("parent"):
+            print("  note: no parent in roles.json: stop notices have no one to go to; register it first")
+        if not p.rec.get("hc_parent"):
+            print("  note: no hc parent (parent not in hc): herdr-watch sends its notices (stop, blocked, error, exited)")
+        if p.rec.get("session_id") and p.rec.get("cwd"):
+            print("\nplanned steps:")
+            for title, text in steps(p.rec):
+                print(f"  {title}: {text}")
+            print("\nrollback (any failure after step 4):")
+            for argv in rollback_argv(p.rec):
+                print(f"  {shlex.join(argv)}")
+
+
+def wait_for(pred, timeout, every=3):
+    end = time.time() + timeout
+    while time.time() < end:
+        if pred():
+            return True
+        time.sleep(every)
+    return pred()
+
+
+def go(p):
+    rec, n = p.rec, p.name
+    append(rec)
+    print(f"step 2: record saved to {RECORDS}")
+    note = ROOT / "handoffs" / f"{n}.note.md"
+    NOTE_FRESH_S = 1800
+    asked = time.time()
+    rc, out, err = run([HERDR_SEND_BIN, n, "--kind", "request", note_msg(n)], timeout=200)
+    if rc not in (0, 3):
+        return fail(rec, f"step 3: herdr-send exit {rc}: {out.strip()} {err.strip()}", stopped=False)
+    time.sleep(10)
+    ok = wait_for(
+        lambda: (herdr_agent(n) or {}).get("agent_status") in ("idle", "done")
+        and note.exists()
+        and note.stat().st_mtime > asked - NOTE_FRESH_S,
+        900,
+        10,
+    )
+    if not ok:
+        return fail(rec, f"step 3: no fresh {note} or not idle after 15 min", stopped=False)
+    print("step 3: note written, agent idle")
+    run([HERDR_BIN, "agent", "prompt", rec["herdr"]["pane"], "/exit"])
+    if not wait_for(lambda: run(["kill", "-0", str(rec["pid"])])[0] != 0, 60, 2):
+        return fail(rec, f"step 4: pid {rec['pid']} still alive after /exit", stopped=False)
+    print("step 4: stopped in herdr (tab kept)")
+    size0 = pathlib.Path(rec["transcript"]).stat().st_size
+    rc, out, err = hc_cmd(hc_run_argv(rec), timeout=60, hc_bin=HC_BIN)
+    if rc != 0:
+        return fail(rec, f"step 5: hc run exit {rc}: {out.strip()} {err.strip()}", stopped=True)
+    print(f"step 5: started in hc: {out.strip()}")
+    try:
+        addr = json.loads(out).get("address")
+    except ValueError:
+        addr = None
+    if not addr:
+        rc2, d = hc_json("get", n, hc_bin=HC_BIN)
+        addr = (d or {}).get("address") if rc2 == 0 else None
+    try:
+        for line in layout_register(rec, addr) if addr else ["no address: layout skipped"]:
+            print(f"step 5b: {line}")
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"step 5b: layout not written ({e}); run: hc-move --layout {n}", file=sys.stderr)
+
+    def reported():
+        rc, d = hc_json("get", n, hc_bin=HC_BIN)
+        return rc == 0 and isinstance(d, dict) and d.get("state") == "live" and bool(d.get("status"))
+
+    if not wait_for(reported, 90):
+        return fail(rec, "step 6: hc terminal not live or no status after 90 s", stopped=True)
+    rc, out, err = run(
+        [HERDR_SEND_BIN, n, "--kind", "notice", moved_notice(n, addr or "?", where_of(rec))], timeout=200
+    )
+    if rc not in (0, 3) or "via hc" not in out:
+        return fail(rec, f"step 6: ping not delivered via hc (exit {rc}): {out.strip()}", stopped=True)
+    if not wait_for(lambda: pathlib.Path(rec["transcript"]).stat().st_size > size0, 120, 5):
+        return fail(rec, "step 6: transcript did not grow after the ping", stopped=True)
+    run([HERDR_BIN, "tab", "rename", rec["herdr"]["tab"], f"moved-{n}"])
+    append({**rec, "at": now(), "state": "moved"})
+    print(f"step 6: verified; herdr tab renamed moved-{n}; state moved")
+    return 0
+
+
+def fail(rec, why, stopped):
+    print(f"hc-move: FAILED -- {why}", file=sys.stderr)
+    append({**rec, "at": now(), "state": "failed", "why": why})
+    if stopped:
+        print("rollback:", file=sys.stderr)
+        for argv in rollback_argv(rec):
+            print(f"  {shlex.join(argv)}", file=sys.stderr)
+    return 1
+
+
+def layout_main(name, dry):
+    recs = (
+        [json.loads(l) for l in RECORDS.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if RECORDS.exists()
+        else []
+    )
+    recs = [r for r in recs if r.get("name") == name and r.get("state") == "moved"]
+    if not recs:
+        print(f"hc-move: no moved record for {name} in {RECORDS}", file=sys.stderr)
+        return 1
+    rec = dict(recs[-1])
+    rc, d = hc_json("get", name, hc_bin=HC_BIN)
+    if rc != 0 or not isinstance(d, dict) or d.get("state") != "live":
+        print(f"hc-move: {name} is not a live hc terminal", file=sys.stderr)
+        return 1
+    addr = d["address"]
+    h = dict(rec.get("herdr") or {})
+    if not h.get("space_label"):
+        h["space_label"], h["space_folder"] = herdr_space_info(h.get("workspace"))
+    rec["herdr"] = h
+    have = d.get("labels") or {}
+    sp, tb = layout_ids(rec)
+    if have.get("herdr.space") not in (None, "", sp):
+        print(f"hc-move: {name} already has herdr.space={have['herdr.space']}; not changed", file=sys.stderr)
+        return 1
+    print(f"hc-move --layout {name} ({addr}){' -- dry run, nothing written' if dry else ''}")
+    try:
+        for line in layout_register(rec, addr, dry=dry):
+            print(f"  {line}")
+    except (RuntimeError, OSError, ValueError) as e:
+        print(f"hc-move: layout not written: {e}", file=sys.stderr)
+        return 1
+    if not dry:
+        append({**rec, "at": now(), "state": "layout", "hc_address": addr, "layout": {"space": sp, "tab": tb}})
+    return 0
+
+
+def repair_main(dry):
+    recs = (
+        [json.loads(l) for l in RECORDS.read_text(encoding="utf-8").splitlines() if l.strip()]
+        if RECORDS.exists()
+        else []
+    )
+    last = {}
+    for r in recs:
+        if r.get("state") in ("moved", "rolled-back"):
+            last[r["name"]] = r
+    moved = [r for r in last.values() if r["state"] == "moved"]
+    info, items = {}, []
+    for r in moved:
+        rc, d = hc_json("get", r["name"], hc_bin=HC_BIN)
+        if rc != 0 or not isinstance(d, dict) or d.get("state") != "live":
+            print(f"  skip {r['name']}: not a live hc terminal")
+            continue
+        h = dict(r.get("herdr") or {})
+        ws = h.get("workspace")
+        if ws not in info:
+            info[ws] = herdr_space_info(ws)
+        rr = {**r, "herdr": h}
+        lp = layout_plan(rr)
+        if info[ws][0]:
+            lp["space_name"], lp["space_folder"] = info[ws][0], None
+        else:
+            lp["space_name"], lp["space_folder"] = None, None
+        items.append((rr, d["address"], lp))
+    whats = []
+
+    def edit(val):
+        v = val
+        whats.clear()
+        for rr, addr, lp in items:
+            v2, what = layout_edit(
+                v, addr, lp["space"], lp["space_name"], lp["space_folder"], lp["tab"], lp["tab_name"]
+            )
+            whats.append(f"{rr['name']} ({addr}): {what}")
+            v = v2
+        return v, "; ".join(whats)
+
+    ver, new, _ = doc_update(edit, dry=dry, root=ROOT)
+    print(f"hc-move --repair-layout: document version {ver}{' (dry run, nothing written)' if dry else ''}")
+    for w in whats:
+        print(f"  {w}")
+    names = {s.get("id"): s.get("name") for s in doc_check(new)}
+    for rr, addr, lp in items:
+        where = f"{names.get(lp['space']) or lp['space_name'] or lp['space']} / {lp['tab_name']}"
+        if not dry:
+            rpc("terminal.label", {"terminal": addr, "labels": {"herdr.space": lp["space"], "where": where}})
+        print(f"  label {rr['name']} ({addr}): where={where}")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+    if args[0] == "--rollback" and len(args) == 2:
+        recs = (
+            [json.loads(l) for l in RECORDS.read_text(encoding="utf-8").splitlines() if l.strip()]
+            if RECORDS.exists()
+            else []
+        )
+        recs = [r for r in recs if r.get("name") == args[1]]
+        if not recs:
+            print(f"hc-move: no record for {args[1]} in {RECORDS}", file=sys.stderr)
+            return 1
+        for argv in rollback_argv(recs[-1]):
+            print(shlex.join(argv))
+        return 0
+    if args[0] == "--repair-layout":
+        return repair_main("--dry-run" in args)
+    if args[0] == "--layout" and len(args) >= 2:
+        return layout_main(args[1], "--dry-run" in args)
+    names = [a for a in args if not a.startswith("--")]
+    mode = "--dry-run" if "--dry-run" in args else "--go" if "--go" in args else None
+    if len(names) != 1 or not mode:
+        print("hc-move: need <agent> and --dry-run or --go", file=sys.stderr)
+        return 1
+    p = gather(names[0])
+    print_plan(p)
+    if mode == "--dry-run":
+        print(f"\ndry run: nothing changed. checks {'all pass' if p.ok else 'FAILED'}.")
+        return 0 if p.ok else 1
+    if not p.ok:
+        print("\nhc-move: checks failed; nothing changed.", file=sys.stderr)
+        return 1
+    return go(p)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

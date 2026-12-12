@@ -1,0 +1,1300 @@
+#!/usr/bin/env python3
+"""herdr-watch: notify a worker's parent when the worker stops or opens a dialog.
+
+Usage:
+  herdr-watch [--dry-run] [--settle SEC] [--replay FILE] [--hc-only] [--replay-hc FILE]
+  herdr-watch --ensure
+  herdr-watch --wait-lock   (LaunchAgent: wait for a running instance to exit, then take over)
+
+Monitors both `herdr` panes (via `HERDR_SOCKET_PATH`) and `hc` terminals (via `hc events --json`).
+Automatically handles:
+  - Worker stop / dialog / error / exit notices to the worker's `roles.json` parent.
+  - Claude API error / Codex capacity retries (up to 3 per 60 min; 4th escalates to parent).
+  - ctx-handoff restart flags in $HERDR_HARNESS_HOME/messages/ctx-restart/<agent>.json.
+  - Roadmap milestone call-backs from `## Milestones` (up to 2 nudges per file sha256).
+  - State-based read receipts for queued herdr-send messages.
+"""
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import re
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import (  # noqa: E402
+    ORCH_ROLES as SHARED_ORCH_ROLES,
+    harness_home,
+    hc_core_up as _shared_hc_core_up,
+    lead_orchestrator,
+    resolve_bin,
+    watch_mute_targets,
+)
+
+ROOT = harness_home()
+SENT = ROOT / "messages/sent.jsonl"
+RECEIPTS = ROOT / "messages/receipts.jsonl"
+WATCH_LOG = ROOT / "messages/watch.jsonl"
+COMPACT_LOG = ROOT / "messages/compact.jsonl"
+LOCK = ROOT / "messages/herdr-watch.lock"
+DORM = ROOT / "dorm.json"
+PARK_WINDOW = 600
+RUN_LOG = ROOT / "logs/herdr-watch.log"
+CTX_DIR = ROOT / "messages/ctx-restart"
+LAST_INPUT = ROOT / "messages/last-input.jsonl"
+CTX_CONFIG = pathlib.Path(os.environ.get("CTX_HANDOFF_STATE_DIR") or ROOT / "coord/ctx-handoff") / "config.json"
+CTX_EVERY, CTX_CONTINUE_AFTER = 30, 5
+CTX_TITLE = "Pending restart"
+COMPACT_RE = re.compile(r"^\W*(Compacted\b|Conversation compacted|Context compacted)", re.I)
+SOCKET = os.environ.get("HERDR_SOCKET_PATH") or os.path.expanduser("~/.config/herdr/herdr.sock")
+SEND_BIN = resolve_bin("herdr-send", "HERDR_SEND_BIN", ROOT)
+HC_BIN = resolve_bin("hc", "HERDR_WATCH_HC_BIN", ROOT)
+HERDR_BIN = resolve_bin("herdr", "HERDR_WATCH_HERDR_BIN", ROOT)
+SEND_ENV = {**os.environ, "HERDR_SENDER": "herdr-watch"}
+ORCH_ROLES = set(SHARED_ORCH_ROLES)
+STOPPED = ("idle", "done")
+SKIP_WINDOW = 120
+LIFECYCLE = ("pane.created", "pane.closed", "pane.exited", "pane.agent_detected")
+FALLBACK_PARENT = lead_orchestrator(ROOT)
+MUTED = watch_mute_targets(ROOT)
+RETRY_TEXT = "[auto] Previous turn interrupted by an API error; resume your work from where it stopped."
+CAPACITY_TEXT = "[auto] Previous turn interrupted by model capacity limits; resume your work from where it stopped."
+CAPACITY_RE = re.compile(r"at capacity|server_overloaded", re.I)
+DEDUPE_WINDOW = 600
+RETRY_DELAYS = (30, 120, 300)
+RETRY_MAX, RETRY_WINDOW = 3, 3600
+SEPARATOR_RE = re.compile(r"^\s*[─━-]{10,}\s*$")
+ASSISTANT_RE = re.compile(r"^[⏺●]\s*(.*)")
+USER_RE = re.compile(r"^[❯>]\s*\S")
+API_ERROR_RE = re.compile(r"^(API Error\b|Request timed out|Connection (lost|error|reset)|.*overloaded_error)", re.I)
+LIMIT_RE = re.compile(r"usage limit|limit reached|rate[ _-]?limit|resets? (at )?\d|\b429\b", re.I)
+BOX_RULE_RE = re.compile(r"^\s*[─━]{10,}")
+RENAME_RE = re.compile(r"^[❯>]\s*/rename(\s|$)")
+HC_REFRESH_EVENTS = ("created", "removed", "finished", "lost", "restarted")
+HC_CTX_LABEL = "ctx"
+
+ROADMAP_NUDGE = True
+ROADMAP_IDLE, ROADMAP_EVERY, ROADMAP_MAX = 300, 30, 2
+ROADMAP_TEXT = (
+    "[auto] Continue roadmap milestone: {ms} ({path}). "
+    "Proceed directly unless you hit a hard stop (park it per the roadmap-mode skill)."
+)
+ROADMAP_ESC_TEXT = (
+    "[auto] {name} was nudged {n} times on roadmap and is still stopped at {ms} ({path}). "
+    "No further nudges until the roadmap file changes. Inspect its screen and decide."
+)
+RM_HEAD_RE = re.compile(r"^\s{0,3}##\s*Milestones\b", re.I)
+RM_END_RE = re.compile(r"^\s{0,3}#{1,2}(?!#)")
+RM_ITEM_RE = re.compile(r"^\s*[-*+]\s*\[\s*([xX]?)\s*\]\s*(.*?)\s*$")
+RM_TITLE_CUT_RE = re.compile(r"\s*—\s*Done check\s*:?|\s+(?:--|-)\s*Done check\s*:?|\s*Done check\s*:|\s+—\s+|⏸", re.I)
+
+
+def roadmap_on():
+    return ROADMAP_NUDGE and os.environ.get("HERDR_WATCH_ROADMAP") != "0"
+
+
+def parse_roadmap(text):
+    """Return (items, problems) from the `## Milestones` section; items: [(done, paused, title)]."""
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if RM_HEAD_RE.match(l)), None)
+    if start is None:
+        return [], ["missing `## Milestones` heading"]
+    items, problems = [], []
+    for l in lines[start + 1 :]:
+        if RM_END_RE.match(l):
+            break
+        if not l.strip() or l.strip().startswith("<!--"):
+            continue
+        m = RM_ITEM_RE.match(l)
+        if not m:
+            if not l[:1].isspace():
+                problems.append(f"line does not start with a checkbox: {l.strip()[:80]}")
+            continue
+        body = m.group(2)
+        title = " ".join(RM_TITLE_CUT_RE.split(body, maxsplit=1)[0].split()) or body[:60]
+        items.append((bool(m.group(1)), "⏸" in body, title))
+    if not items and not problems:
+        problems.append("no checklist items under `## Milestones`")
+    return items, problems
+
+
+def rename_only(screen):
+    lines = screen.splitlines()
+    rules = [i for i, l in enumerate(lines) if BOX_RULE_RE.match(l)]
+    if len(rules) >= 2:
+        lines = lines[: rules[-2]]
+    for l in reversed(lines):
+        if ASSISTANT_RE.match(l):
+            return False
+        if USER_RE.match(l):
+            return bool(RENAME_RE.match(l))
+    return False
+
+
+BG_SHELL_RE = re.compile(r"·\s*\d+ (?:shell|monitor)s? still running")
+
+
+def bg_shell(screen):
+    return any(BG_SHELL_RE.search(l) for l in screen.splitlines()[-8:])
+
+
+def api_failure(screen):
+    lines = screen.splitlines()
+    seps = [i for i, l in enumerate(lines) if SEPARATOR_RE.match(l)]
+    if len(seps) >= 2:
+        lines = lines[: seps[-2]]
+    for i in range(len(lines) - 1, -1, -1):
+        l = lines[i]
+        if USER_RE.match(l):
+            return None
+        m = ASSISTANT_RE.match(l)
+        if m:
+            if not API_ERROR_RE.match(m.group(1)):
+                return None
+            block = "\n".join([m.group(1)] + lines[i + 1 :])
+            return "limit" if LIMIT_RE.search(block) else "error"
+    return None
+
+
+def capacity_failure(screen):
+    tail = [l for l in screen.splitlines() if l.strip()][-12:]
+    return "capacity" if any(CAPACITY_RE.search(l) for l in tail) else None
+
+
+def log(msg):
+    print(f"herdr-watch: {msg}", file=sys.stderr, flush=True)
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
+
+
+def epoch(s):
+    try:
+        t = datetime.datetime.fromisoformat(s)
+    except (TypeError, ValueError):
+        return None
+    return (t if t.tzinfo else t.astimezone()).timestamp()
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def append_jsonl(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def git_ref(cwd):
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+
+    def g(*a):
+        p = subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=5)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    try:
+        head = g("rev-parse", "--short", "HEAD")
+        return f"{g('rev-parse', '--abbrev-ref', 'HEAD')} {head}" if head else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+class Watcher:
+    def __init__(self, dry_run, settle):
+        self.dry_run, self.settle = dry_run, settle
+        self.agents = {}
+        self.status = {}
+        self.change = {}
+        self.notified = set()
+        self.pending = {}
+        self.idle_at = {}
+        self.woke = {}
+        self.roles = {}
+        self.roles_logged = False
+        self.api_due = {}
+        self.api_seen = set()
+        self.retries = {}
+        self.last_notice = {}
+        self.ctx_due = 0.0
+        self.ctx_mem = {}
+        self.roadmap_due = 0.0
+        self.stopped_at = {}
+        self.rm_seen = {}
+        self.rm_last = {}
+        self.rm_count = {}
+        self.rm_escalated = set()
+        self.rm_fmt = set()
+        for r in read_jsonl(WATCH_LOG)[-2000:]:
+            at = epoch(r.get("at"))
+            if r.get("kind") == "api-retry" and r.get("action") == "retry" and at is not None:
+                self.retries.setdefault(r.get("agent"), []).append(at)
+            elif r.get("kind") == "roadmap-continue":
+                key = (r.get("agent"), r.get("hash"))
+                if r.get("action") == "escalate":
+                    self.rm_escalated.add(key)
+                else:
+                    self.rm_count[key] = self.rm_count.get(key, 0) + 1
+                if at is not None:
+                    self.rm_last[key[0]] = max(self.rm_last.get(key[0], at), at)
+            elif r.get("kind") == "roadmap-format":
+                self.rm_fmt.add((r.get("agent"), r.get("hash")))
+
+    def load_roles(self):
+        try:
+            roles = json.loads((ROOT / "roles.json").read_text(encoding="utf-8"))
+            if not isinstance(roles, dict):
+                raise ValueError("not an object")
+            self.roles = {k: v for k, v in roles.items() if isinstance(v, dict)}
+        except (OSError, ValueError) as e:
+            log(f"roles.json unreadable: {e}")
+        else:
+            if not self.roles_logged:
+                self.roles_logged = True
+                log(f"roles.json: {len(self.roles)} entries")
+
+    def owns(self, pane):
+        return not str(pane or "").startswith("hc:")
+
+    def refresh(self):
+        self.load_roles()
+        try:
+            p = subprocess.run([HERDR_BIN, "agent", "list"], capture_output=True, text=True, timeout=30)
+            agents = json.loads(p.stdout)["result"]["agents"]
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            log(f"agent list failed: {e}")
+            return
+        self.agents = {a["pane_id"]: a for a in agents if a.get("pane_id")}
+        for pane, a in self.agents.items():
+            self.status.setdefault(pane, a.get("agent_status"))
+
+    def worker(self, pane):
+        name = (self.agents.get(pane) or {}).get("name")
+        r = self.roles.get(name) if name else None
+        if not r or not r.get("parent") or r.get("retired") or r.get("role") in ORCH_ROLES:
+            return None
+        return name, r["parent"]
+
+    def on_status(self, pane, st, t):
+        if pane not in self.agents:
+            self.refresh()
+        prev = self.status.get(pane)
+        if st == prev:
+            return
+        self.status[pane] = st
+        self.change[pane] = self.change.get(pane, 0) + 1
+        if prev == "working" and st in STOPPED:
+            self.idle_at[pane] = t
+        if st in STOPPED and prev not in STOPPED:
+            self.stopped_at[pane] = t
+        if st == "working" and prev in STOPPED:
+            self.receipts(pane, t)
+        if st == "working":
+            self.woke[pane] = (t, prev in STOPPED)
+        self.api_due.pop(pane, None)
+        if prev == "working" and st in STOPPED and (self.agents.get(pane) or {}).get("agent") in ("claude", "codex"):
+            self.api_due[pane] = (
+                t + RETRY_DELAYS[min(len(self.recent_retries(pane, t)), len(RETRY_DELAYS) - 1)],
+                self.change[pane],
+            )
+        w = self.worker(pane)
+        if not w:
+            return
+        if st == "working":
+            self.pending.pop(pane, None)
+        elif st == "blocked":
+            self.pending.pop(pane, None)
+            self.notify(pane, w, prev, st, t)
+        elif prev == "working" and st in STOPPED:
+            self.pending[pane] = (t + self.settle, self.change[pane])
+
+    def tick(self, t):
+        if t >= self.ctx_due:
+            self.ctx_due = t + CTX_EVERY
+            try:
+                self.ctx_check(t)
+            except Exception as e:
+                log(f"ctx-restart check failed: {e}")
+        if roadmap_on() and t >= self.roadmap_due:
+            self.roadmap_due = t + ROADMAP_EVERY
+            try:
+                self.roadmap_check(t)
+            except Exception as e:
+                log(f"roadmap check failed: {e!r}")
+        for pane, (due, ch) in list(self.api_due.items()):
+            if t >= due:
+                del self.api_due[pane]
+                if self.change.get(pane) == ch and self.status.get(pane) in STOPPED:
+                    self.api_check(pane, t)
+        for pane, (due, ch) in list(self.pending.items()):
+            if t >= due:
+                del self.pending[pane]
+                w = self.worker(pane)
+                if w and self.change.get(pane) == ch and self.status.get(pane) in STOPPED:
+                    if self.idle_compaction(pane):
+                        log(f"{w[0]} working->{self.status[pane]}: skipped, idle auto-compaction")
+                        continue
+                    if (pane, ch) in self.api_seen or (
+                        pane in self.api_due and (api_failure(self.screen(pane)) or capacity_failure(self.screen(pane)))
+                    ):
+                        log(f"{w[0]} working->{self.status[pane]}: skipped, API Error handled by api-retry")
+                        continue
+                    if bg_shell(self.screen(pane)):
+                        log(f"{w[0]} working->{self.status[pane]}: skipped, background shell still running")
+                        continue
+                    if rename_only(self.screen(pane)):
+                        log(f"{w[0]} working->{self.status[pane]}: skipped, only /rename since the last turn")
+                        continue
+                    self.notify(pane, w, "working", self.status[pane], t)
+
+    def next_due(self):
+        return min(
+            [due for due, _ in [*self.pending.values(), *self.api_due.values()]]
+            + [self.ctx_due]
+            + ([self.roadmap_due] if roadmap_on() else [])
+        )
+
+    # ---- roadmap call-backs ----
+
+    def ctx_active(self, name):
+        for f in sorted(CTX_DIR.glob("*.json")) if CTX_DIR.exists() else []:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict) and d.get("agent") == name and d.get("state") != "done":
+                return True
+        return False
+
+    def roadmap_check(self, t):
+        self.load_roles()
+        try:
+            idle_min = float((json.loads(CTX_CONFIG.read_text(encoding="utf-8")) or {}).get("orch_idle_minutes") or 15)
+        except (OSError, ValueError, AttributeError, TypeError):
+            idle_min = 15.0
+        for pane, a in list(self.agents.items()):
+            if not self.owns(pane):
+                continue
+            name = a.get("name")
+            r = self.roles.get(name) if name else None
+            if not r or not r.get("roadmap") or r.get("retired"):
+                continue
+            if (self.status.get(pane) or a.get("agent_status")) not in STOPPED:
+                self.rm_seen.pop(pane, None)
+                continue
+            since = self.stopped_at.get(pane)
+            if since is None:
+                since = self.rm_seen.setdefault(pane, t)
+            if t - since < ROADMAP_IDLE or t - self.rm_last.get(name, float("-inf")) < ROADMAP_IDLE:
+                continue
+            path = os.path.expanduser(str(r["roadmap"]))
+            try:
+                raw = pathlib.Path(path).read_bytes()
+            except OSError:
+                continue
+            h = hashlib.sha256(raw).hexdigest()[:16]
+            items, problems = parse_roadmap(raw.decode("utf-8", "replace"))
+            if problems and (name, h) not in self.rm_fmt:
+                self.rm_fmt.add((name, h))
+                self.roadmap_log(t, "roadmap-format", name, pane, h, path=path, problems=problems)
+            nxt = next((title for done, paused, title in items if not done and not paused), None)
+            if nxt is None or (name, h) in self.rm_escalated:
+                continue
+            li = self.last_input(pane)
+            if li is not None and t - li < idle_min * 60:
+                continue
+            if self.unread_for(name, pane) or self.ctx_active(name):
+                continue
+            if self.quiet(name, pane, "idle", t) or bg_shell(self.screen(pane)):
+                continue
+            self.rm_last[name] = t
+            n = self.rm_count.get((name, h), 0)
+            if n < ROADMAP_MAX:
+                self.rm_count[(name, h)] = n + 1
+                self.roadmap_log(
+                    t,
+                    "roadmap-continue",
+                    name,
+                    pane,
+                    h,
+                    action="continue",
+                    to=name,
+                    milestone=nxt,
+                    path=path,
+                    attempt=n + 1,
+                    text=ROADMAP_TEXT.format(ms=nxt, path=path),
+                    send="request",
+                )
+            else:
+                self.rm_escalated.add((name, h))
+                parent = r.get("parent") or FALLBACK_PARENT
+                if parent == name:
+                    parent = None
+                self.roadmap_log(
+                    t,
+                    "roadmap-continue",
+                    name,
+                    pane,
+                    h,
+                    action="escalate",
+                    to=parent,
+                    milestone=nxt,
+                    path=path,
+                    text=ROADMAP_ESC_TEXT.format(name=name, n=n, ms=nxt, path=path),
+                    send="notice",
+                )
+
+    def roadmap_log(self, t, kind, name, pane, h, send=None, **extra):
+        to, text = extra.get("to"), extra.get("text")
+        if self.dry_run:
+            if kind == "roadmap-format":
+                print(f"ROADMAP-FORMAT {name}: {'; '.join(extra['problems'])} ({extra['path']})", flush=True)
+            elif to:
+                print(f"{'ROADMAP' if send == 'request' else 'NOTICE'} -> {to}: {text}", flush=True)
+            return
+        append_jsonl(WATCH_LOG, {"at": iso(t), "kind": kind, "agent": name, "pane": pane, "hash": h, **extra})
+        if kind == "roadmap-format":
+            log(f"{name}: roadmap format: {extra['problems']}")
+            return
+        log(f"{name}: roadmap {extra.get('action')} -> {to}: {extra.get('milestone')}")
+        if not to:
+            return
+        try:
+            if to in MUTED and send == "notice":
+                log(f"muted notice to {to}: {text[:80]}")
+                return
+            subprocess.Popen(
+                [SEND_BIN, to, text, "--kind", send],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=SEND_ENV,
+            )
+        except OSError as e:
+            log(f"herdr-send failed: {e}")
+
+    # ---- ctx-handoff restarts ----
+
+    def ctx_flags(self):
+        try:
+            cfg = json.loads(CTX_CONFIG.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}, []
+        if not isinstance(cfg, dict) or not cfg.get("enabled"):
+            return cfg, []
+        flags = []
+        for f in sorted(CTX_DIR.glob("*.json")) if CTX_DIR.exists() else []:
+            try:
+                d = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            d = {**d, **self.ctx_mem.get(d.get("agent"), {}), "_path": f}
+            if d.get("agent") and d.get("state") != "done":
+                flags.append(d)
+        return cfg, flags
+
+    def ctx_pending(self, name):
+        return any(f["agent"] == name for f in self.ctx_flags()[1])
+
+    def ctx_set(self, flag, **kw):
+        if self.dry_run:
+            self.ctx_mem.setdefault(flag["agent"], {}).update(kw)
+            return
+        d = {k: v for k, v in flag.items() if k != "_path"}
+        d.update(kw)
+        tmp = flag["_path"].with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        os.replace(tmp, flag["_path"])
+
+    def unread_for(self, name, pane):
+        done = {r.get("id") for r in read_jsonl(RECEIPTS)}
+        return any(
+            e.get("result") == "queued" and e.get("id") not in done and (e.get("to") == name or e.get("toPane") == pane)
+            for e in read_jsonl(SENT)[-500:]
+        )
+
+    def last_input(self, pane):
+        ats = [epoch(r.get("at")) for r in read_jsonl(LAST_INPUT)[-2000:] if r.get("pane") == pane]
+        return max([a for a in ats if a is not None], default=None)
+
+    def ctx_act(self, action, name, pane, t, text=None):
+        if self.dry_run:
+            what = text if action == "continue" else "/clear" if action == "clear" else "mark " + CTX_TITLE
+            print(f"CTX -> {name}: {what}", flush=True)
+            return
+        append_jsonl(WATCH_LOG, {"at": iso(t), "kind": "ctx-restart", "agent": name, "pane": pane, "action": action})
+        try:
+            if action == "mark":
+                subprocess.run(
+                    [HERDR_BIN, "pane", "report-metadata", "--source", "ctx-handoff", pane, "--title", CTX_TITLE],
+                    capture_output=True,
+                    timeout=10,
+                )
+            elif action == "clear":
+                subprocess.run(
+                    [HERDR_BIN, "pane", "report-metadata", "--source", "ctx-handoff", pane, "--clear-title"],
+                    capture_output=True,
+                    timeout=10,
+                )
+                subprocess.run([HERDR_BIN, "agent", "prompt", pane, "/clear"], capture_output=True, timeout=30)
+            else:
+                subprocess.Popen(
+                    [SEND_BIN, name, text, "--kind", "request"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    env=SEND_ENV,
+                )
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"ctx-restart {action} {name} failed: {e}")
+
+    def ctx_check(self, t):
+        cfg, flags = self.ctx_flags()
+        if not flags:
+            return
+        self.refresh()
+        idle_min = float(cfg.get("orch_idle_minutes") or 15)
+        for f in flags:
+            name = f["agent"]
+            pane = next((p for p, a in self.agents.items() if a.get("name") == name), None) or f.get("pane")
+            if not self.owns(pane):
+                continue
+            st = self.status.get(pane) or (self.agents.get(pane) or {}).get("agent_status")
+            if st not in STOPPED:
+                continue
+            if f.get("state") == "cleared":
+                if t - (f.get("cleared_at_t") or t) >= CTX_CONTINUE_AFTER:
+                    text = (
+                        f"[auto] Context reset (ctx-handoff). Handoff file handoffs/{name}.md was injected at "
+                        f"SessionStart; resume from 'Next step'."
+                    )
+                    self.ctx_act("continue", name, pane, t, text)
+                    self.ctx_set(f, state="done", done_at=iso(t))
+                continue
+            if t - self.idle_at.get(pane, float("-inf")) < self.settle or self.unread_for(name, pane):
+                continue
+            if f.get("kind") == "orch":
+                li = self.last_input(pane)
+                if li is not None and t - li < idle_min * 60:
+                    if f.get("state") != "marked":
+                        self.ctx_act("mark", name, pane, t)
+                        self.ctx_set(f, state="marked", marked_at=iso(t))
+                    continue
+            if self.ctx_act("clear", name, pane, t) is False:
+                continue
+            self.ctx_set(f, state="cleared", cleared_at=iso(t), cleared_at_t=t)
+
+    def screen(self, pane):
+        try:
+            p = subprocess.run(
+                [HERDR_BIN, "agent", "read", pane, "--source", "recent-unwrapped", "--lines", "15"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return p.stdout if p.returncode == 0 else ""
+
+    def agent_name(self, pane):
+        return (self.agents.get(pane) or {}).get("name") or pane
+
+    def recent_retries(self, pane, t):
+        return [x for x in self.retries.get(self.agent_name(pane), []) if 0 <= t - x < RETRY_WINDOW]
+
+    def api_check(self, pane, t):
+        screen = self.screen(pane)
+        codex = (self.agents.get(pane) or {}).get("agent") == "codex"
+        kind = capacity_failure(screen) if codex else api_failure(screen)
+        if not kind:
+            return
+        self.api_seen.add((pane, self.change.get(pane)))
+        name = self.agent_name(pane)
+        r = self.roles.get(name) or {}
+        parent = r.get("parent") if r.get("parent") and not r.get("retired") else FALLBACK_PARENT
+        sent = self.recent_retries(pane, t)
+        if kind == "limit":
+            reason = "usage-limit"
+            text = (
+                f"[auto] {name} stopped on usage/rate limit ({pane}). "
+                f"Not retrying automatically; resume after quota resets."
+            )
+        elif len(sent) >= RETRY_MAX:
+            reason = "retry-cap"
+            text = (
+                f"[auto] {name} hit API errors again within 60 min ({pane}); already auto-retried {len(sent)} times. "
+                f"Not retrying again; inspect its screen and decide."
+            )
+        else:
+            self.retries.setdefault(name, []).append(t)
+            self.api_send(
+                "retry",
+                name,
+                pane,
+                name,
+                CAPACITY_TEXT if kind == "capacity" else RETRY_TEXT,
+                "request",
+                t,
+                attempt=len(sent) + 1,
+                reason=kind,
+            )
+            return
+        if parent == name:
+            log(f"{name}: {reason}, no one else to tell")
+            parent = None
+        self.api_send("notify", name, pane, parent, text, "notice", t, reason=reason)
+
+    def api_send(self, action, name, pane, to, text, kind, t, **extra):
+        if self.dry_run:
+            if to:
+                print(f"{'RETRY' if action == 'retry' else 'NOTICE'} -> {to}: {text}", flush=True)
+            return
+        append_jsonl(
+            WATCH_LOG,
+            {"at": iso(t), "kind": "api-retry", "agent": name, "pane": pane, "action": action, "to": to, "text": text, **extra},
+        )
+        if not to:
+            return
+        try:
+            if to in MUTED and kind == "notice":
+                log(f"muted notice to {to}: {text[:80]}")
+                return
+            subprocess.Popen(
+                [SEND_BIN, to, text, "--kind", kind],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=SEND_ENV,
+            )
+        except OSError as e:
+            log(f"herdr-send failed: {e}")
+
+    def idle_compaction(self, pane):
+        since, from_stop = self.woke.get(pane, (None, False))
+        if not from_stop:
+            return False
+        name = (self.agents.get(pane) or {}).get("name")
+        for r in read_jsonl(RECEIPTS)[-500:]:
+            at = epoch(r.get("at"))
+            if r.get("by") in (pane, name) and r.get("via") != "state" and at is not None and at >= since - 2:
+                return False
+        for c in read_jsonl(COMPACT_LOG)[-200:]:
+            at = epoch(c.get("at"))
+            if c.get("pane") == pane and at is not None and at >= since - 5:
+                return True
+        try:
+            p = subprocess.run(
+                [HERDR_BIN, "pane", "read", pane, "--source", "recent", "--lines", "40"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        tail = [l for l in p.stdout.splitlines() if l.strip()][-12:]
+        return any(COMPACT_RE.match(l) for l in tail)
+
+    def new_work(self, name, pane, since):
+        for e in read_jsonl(SENT)[-500:]:
+            at = epoch(e.get("at"))
+            if (e.get("to") == name or e.get("toPane") == pane) and at is not None and at > since and e.get("from") != "herdr-watch":
+                return True
+        typed = self.last_input(pane)
+        return typed is not None and typed > since
+
+    def reported_recently(self, name, parent, t):
+        ppane = next((p for p, a in self.agents.items() if a.get("name") == parent), None)
+        for e in read_jsonl(SENT)[-500:]:
+            at = epoch(e.get("at"))
+            if e.get("from") == name and e.get("to") in (parent, ppane) and at and 0 <= t - at <= SKIP_WINDOW:
+                return True
+        return False
+
+    def notify(self, pane, w, prev, st, t):
+        name, parent = w
+        key = (pane, self.change.get(pane))
+        if key in self.notified:
+            return
+        self.notified.add(key)
+        why = self.quiet(name, pane, st, t)
+        if why:
+            log(f"{name} {prev}->{st}: skipped, {why}")
+            return
+        if st not in ("blocked", "error", "exited") and self.ctx_pending(name):
+            log(f"{name} {prev}->{st}: skipped, ctx-handoff restart pending")
+            return
+        if self.reported_recently(name, parent, t):
+            log(f"{name} {prev}->{st}: skipped, it reported to {parent} in the last {SKIP_WINDOW // 60} min")
+            return
+        if st not in ("blocked", "error", "exited"):
+            since = (self.woke.get(pane) or (None, False))[0]
+            typed = self.last_input(pane)
+            if since is not None and typed is not None and typed >= since - 5:
+                log(f"{name} {prev}->{st}: skipped, the user started this turn in the pane")
+                return
+            last = self.last_notice.get(pane)
+            if last is not None and 0 <= t - last < DEDUPE_WINDOW and not self.new_work(name, pane, last):
+                log(f"{name} {prev}->{st}: skipped, already notified {int(t - last)} s ago with no new work since")
+                return
+            self.last_notice[pane] = t
+        cwd = (self.agents.get(pane) or {}).get("foreground_cwd") or (self.agents.get(pane) or {}).get("cwd")
+        where = ", ".join(x for x in (pane, git_ref(cwd)) if x)
+        if st == "blocked":
+            text = f"[auto] {name} opened a dialog or is waiting for input ({prev}->blocked, {where}). Inspect its screen."
+        elif st == "error":
+            text = f"[auto] {name} stopped with an error ({prev}->error, {where}). Inspect its screen."
+        elif st == "exited":
+            text = f"[auto] {name} process exited ({where}). Inspect its screen or run `hc ls --all`."
+        else:
+            text = f"[auto] {name} stopped ({prev}->{st}, {where}). Read its screen and verify."
+        if parent in MUTED:
+            if self.dry_run:
+                print(f"MUTED -> {parent}: {text}", flush=True)
+                return
+            append_jsonl(
+                WATCH_LOG,
+                {"at": iso(t), "worker": name, "parent": parent, "pane": pane, "from": prev, "to": st, "text": text, "muted": True},
+            )
+            return
+        if self.dry_run:
+            print(f"NOTICE -> {parent}: {text}", flush=True)
+            return
+        append_jsonl(
+            WATCH_LOG,
+            {"at": iso(t), "worker": name, "parent": parent, "pane": pane, "from": prev, "to": st, "text": text},
+        )
+        try:
+            subprocess.Popen(
+                [SEND_BIN, parent, text, "--kind", "notice"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=SEND_ENV,
+            )
+        except OSError as e:
+            log(f"herdr-send failed: {e}")
+
+    def quiet(self, name, pane, st, t):
+        try:
+            d = json.loads(DORM.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        if name in (d.get("agents") or {}):
+            return "in the dorm"
+        for e in (d.get("log") or [])[-200:]:
+            at = epoch(e.get("at")) if isinstance(e, dict) else None
+            if at is not None and e.get("park") == name and abs(t - at) <= PARK_WINDOW:
+                return f"parked by dorm in the last {PARK_WINDOW // 60} min"
+        if st != "exited" and not self.alive(pane):
+            return "no longer live"
+        return None
+
+    def alive(self, pane):
+        self.refresh()
+        return pane in self.agents
+
+    def receipts(self, pane, t):
+        went_idle = self.idle_at.get(pane)
+        if went_idle is None:
+            return
+        name = (self.agents.get(pane) or {}).get("name")
+        done = {r.get("id") for r in read_jsonl(RECEIPTS)}
+        for e in read_jsonl(SENT)[-500:]:
+            at = epoch(e.get("at"))
+            if (
+                e.get("result") == "queued"
+                and e.get("id") not in done
+                and at is not None
+                and at <= went_idle
+                and (e.get("toPane") == pane or (name and e.get("to") == name))
+            ):
+                append_jsonl(
+                    RECEIPTS,
+                    {"id": e["id"], "by": name or pane, "at": iso(t), "state": "read", "via": "state"},
+                )
+                done.add(e["id"])
+
+
+def hc_core_up():
+    return _shared_hc_core_up(skip_env="HERDR_WATCH_SKIP_SOCKET_CHECK")
+
+
+def hc_run(*args, json_out=True, timeout=10):
+    if not hc_core_up():
+        return None, ""
+    argv = [HC_BIN, args[0], *(["--json"] if json_out else []), *args[1:]]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return p.returncode, p.stdout
+
+
+class HcWatcher(Watcher):
+    def hc_entry(self, t):
+        key = f"hc:{t.get('address')}"
+        st = (t.get("status") or {}).get("state") if isinstance(t.get("status"), dict) else None
+        return key, {
+            "name": t.get("name"),
+            "pane_id": key,
+            "agent": t.get("agent") or "",
+            "agent_status": st,
+            "cwd": t.get("cwd"),
+            "address": t.get("address"),
+            "hc_parent": t.get("parent"),
+        }
+
+    def load(self, terminals, t):
+        self.load_roles()
+        fresh = {}
+        for term in terminals or []:
+            if term.get("state", "live") != "live" or not term.get("address"):
+                continue
+            key, a = self.hc_entry(term)
+            fresh[key] = a
+        self.agents = fresh
+        for key, a in fresh.items():
+            if key not in self.status:
+                self.status[key] = a["agent_status"]
+            elif a["agent_status"] and a["agent_status"] != self.status[key]:
+                self.on_status(key, a["agent_status"], t)
+
+    def refresh(self):
+        self.load_roles()
+        rc, out = hc_run("ls")
+        try:
+            terms = json.loads(out)["terminals"] if rc == 0 else None
+        except (ValueError, KeyError, TypeError):
+            terms = None
+        if terms is None:
+            log(f"hc ls failed (exit {rc})")
+            return
+        fresh = {}
+        for term in terms:
+            if term.get("state", "live") != "live" or not term.get("address"):
+                continue
+            key, a = self.hc_entry(term)
+            a["agent_status"] = self.status.get(key)
+            old = self.agents.get(key)
+            if old is not None:
+                a["hc_parent"] = old.get("hc_parent")
+            else:
+                rc2, out2 = hc_run("get", term["address"])
+                try:
+                    a["hc_parent"] = json.loads(out2).get("parent") if rc2 == 0 else "?"
+                except (ValueError, AttributeError):
+                    a["hc_parent"] = "?"
+            fresh[key] = a
+        self.agents = fresh
+
+    def owns(self, pane):
+        return bool(pane) and pane in self.agents
+
+    def alive(self, pane):
+        addr = (self.agents.get(pane) or {}).get("address") or str(pane).removeprefix("hc:")
+        rc, out = hc_run("get", addr)
+        if rc is None:
+            return True
+        if rc != 0:
+            return False
+        try:
+            st = json.loads(out).get("state")
+        except (ValueError, AttributeError):
+            return True
+        return st in (None, "live")
+
+    def notify(self, pane, w, prev, st, t):
+        if st in ("blocked", "error", "exited") and (self.agents.get(pane) or {}).get("hc_parent"):
+            log(f"{w[0]} {prev}->{st}: skipped, hc notes its hc parent")
+            return
+        return super().notify(pane, w, prev, st, t)
+
+    def on_status(self, pane, st, t):
+        prev = self.status.get(pane)
+        super().on_status(pane, st, t)
+        if st == "error" and prev != "error":
+            w = self.worker(pane)
+            if w:
+                self.notify(pane, w, prev, "error", t)
+
+    def on_exit(self, term, t):
+        pane = f"hc:{term}"
+        w = self.worker(pane)
+        if w:
+            self.change[pane] = self.change.get(pane, 0) + 1
+            self.notify(pane, w, self.status.get(pane), "exited", t)
+        self.status[pane] = None
+
+    def screen(self, pane):
+        addr = (self.agents.get(pane) or {}).get("address") or str(pane).removeprefix("hc:")
+        rc, out = hc_run("read", addr, "--lines", "0", json_out=False)
+        return out if rc == 0 else ""
+
+    def idle_compaction(self, pane):
+        since, from_stop = self.woke.get(pane, (None, False))
+        if not from_stop:
+            return False
+        name = (self.agents.get(pane) or {}).get("name")
+        for r in read_jsonl(RECEIPTS)[-500:]:
+            at = epoch(r.get("at"))
+            if r.get("by") in (pane, name) and r.get("via") not in ("state", "turn") and at is not None and at >= since - 2:
+                return False
+        for c in read_jsonl(COMPACT_LOG)[-200:]:
+            at = epoch(c.get("at"))
+            if c.get("pane") == pane and at is not None and at >= since - 5:
+                return True
+        tail = [l for l in self.screen(pane).splitlines() if l.strip()][-12:]
+        return any(COMPACT_RE.match(l) for l in tail)
+
+    def ctx_act(self, action, name, pane, t, text=None):
+        if self.dry_run or action == "continue":
+            return super().ctx_act(action, name, pane, t, text)
+        append_jsonl(WATCH_LOG, {"at": iso(t), "kind": "ctx-restart", "agent": name, "pane": pane, "action": action})
+        addr = (self.agents.get(pane) or {}).get("address") or str(pane).removeprefix("hc:")
+        if action == "mark":
+            hc_run("label", addr, f"{HC_CTX_LABEL}=restart-pending")
+        elif action == "clear":
+            rc, out = hc_run("get", addr)
+            try:
+                st = (json.loads(out).get("status") or {}).get("state") if rc == 0 else None
+            except (ValueError, AttributeError):
+                st = None
+            if st not in STOPPED:
+                log(f"ctx-restart clear {name}: not sent, hc status {st}")
+                return False
+            rc, out = hc_run("send", addr, "/clear", timeout=60)
+            if rc != 0:
+                log(f"ctx-restart clear {name}: hc send refused (exit {rc}): {out.strip()[:200]}")
+                return False
+            hc_run("label", addr, f"{HC_CTX_LABEL}=")
+
+    def on_event(self, obj, t):
+        if isinstance(obj.get("terminals"), list):
+            self.load(obj["terminals"], t)
+            return
+        if obj.get("method") != "event":
+            return
+        e = obj.get("params") or {}
+        kind, term, data = e.get("type"), e.get("terminal"), e.get("data") or {}
+        if os.environ.get("HERDR_WATCH_DEBUG"):
+            log(f"hc event {kind} {term}")
+        if kind == "status" and term:
+            st = (data.get("status") or {}).get("state") if isinstance(data.get("status"), dict) else None
+            if st:
+                self.on_status(f"hc:{term}", st, t)
+        elif kind in HC_REFRESH_EVENTS:
+            if kind in ("finished", "lost") and term:
+                self.on_exit(term, t)
+            self.refresh()
+
+
+def hc_live(w, exit_at=None):
+    backoff = 1
+    while exit_at is None or time.time() < exit_at:
+        if not hc_core_up():
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+        try:
+            p = subprocess.Popen(
+                [HC_BIN, "events", "--json"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as e:
+            log(f"hc events: {e}; retry in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+        log("hc: following events")
+        buf, snapshot = b"", False
+        try:
+            while True:
+                now = time.time()
+                waits = [x - now for x in (w.next_due(), exit_at) if x is not None]
+                if not snapshot:
+                    waits = [min(waits + [10.0])] if waits else [10.0]
+                    waits = [10.0] if waits[0] <= 0 else waits
+                r, _, _ = select.select([p.stdout], [], [], max(0.0, min(waits)) if waits else None)
+                if snapshot:
+                    w.tick(time.time())
+                if exit_at is not None and time.time() >= exit_at:
+                    return
+                if not r:
+                    continue
+                data = os.read(p.stdout.fileno(), 65536)
+                if not data:
+                    raise OSError("hc events ended")
+                backoff = 1
+                buf += data
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    w.on_event(obj, time.time())
+                    snapshot = snapshot or isinstance(obj.get("terminals"), list)
+        except OSError as e:
+            log(f"hc: {e}; reconnecting in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        finally:
+            p.kill()
+            p.wait()
+
+
+def hc_thread(dry, settle, exit_at):
+    def run():
+        w = HcWatcher(dry, settle)
+        while True:
+            try:
+                hc_live(w, exit_at)
+                return
+            except Exception as e:
+                log(f"hc side failed: {e!r}; restarting in 30 s")
+                time.sleep(30)
+
+    th = threading.Thread(target=run, name="hc-watch", daemon=True)
+    th.start()
+    return th
+
+
+def replay_hc(w, path):
+    w.refresh()
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        w.tick(e["t"])
+        if e.get("event") in ("finished", "lost"):
+            w.on_exit(e["terminal"], e["t"])
+        elif not e.get("tick"):
+            w.on_status(f"hc:{e['terminal']}", e["state"], e["t"])
+
+
+def replay(w, path):
+    w.refresh()
+    for line in pathlib.Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        e = json.loads(line)
+        w.tick(e["t"])
+        if not e.get("tick"):
+            w.on_status(e["pane_id"], e["agent_status"], e["t"])
+
+
+def subscribe(w):
+    w.refresh()
+    subs = [{"type": "pane.agent_status_changed", "pane_id": p} for p in sorted(w.agents)]
+    subs += [{"type": t} for t in LIFECYCLE]
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(SOCKET)
+    req = {
+        "id": f"herdr-watch-{os.getpid()}-{int(time.time())}",
+        "method": "events.subscribe",
+        "params": {"subscriptions": subs},
+    }
+    s.sendall((json.dumps(req) + "\n").encode())
+    return s
+
+
+def event_of(obj):
+    if "event" in obj and isinstance(obj.get("data"), dict):
+        return obj["event"], obj["data"]
+    res = obj.get("result")
+    if isinstance(res, dict) and "event" in res and isinstance(res.get("data"), dict):
+        return res["event"], res["data"]
+    if "error" in obj:
+        log(f"socket error: {obj['error']}")
+    return None, None
+
+
+def live(w):
+    exit_at = (
+        float(os.environ["HERDR_WATCH_EXIT_AFTER"]) + time.time() if os.environ.get("HERDR_WATCH_EXIT_AFTER") else None
+    )
+    pane_every = float(os.environ.get("HERDR_WATCH_PANE_EVERY") or 60)
+    backoff, subscribed = 1, set()
+    while exit_at is None or time.time() < exit_at:
+        try:
+            s = subscribe(w)
+        except OSError as e:
+            log(f"cannot connect to {SOCKET}: {e}; retry in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+            continue
+        log(f"subscribed: {len(w.agents)} panes")
+        for p in set(w.agents) - subscribed if subscribed else ():
+            w.on_status(p, w.agents[p].get("agent_status"), time.time())
+        subscribed, pane_due = set(w.agents), time.time() + pane_every
+        buf, resubscribe = b"", False
+        try:
+            while not resubscribe:
+                now = time.time()
+                if now >= pane_due:
+                    pane_due = now + pane_every
+                    w.refresh()
+                    new = set(w.agents) - subscribed
+                    if new:
+                        log(f"new panes {sorted(new)}: resubscribing")
+                        break
+                waits = [x - now for x in (w.next_due(), exit_at, pane_due) if x is not None]
+                timeout = max(0.0, min(waits)) if waits else None
+                r, _, _ = select.select([s], [], [], timeout)
+                w.tick(time.time())
+                if exit_at is not None and time.time() >= exit_at:
+                    return
+                if not r:
+                    continue
+                data = s.recv(65536)
+                if not data:
+                    raise OSError("socket closed")
+                backoff = 1
+                buf += data
+                while b"\n" in buf:
+                    line, _, buf = buf.partition(b"\n")
+                    try:
+                        kind, d = event_of(json.loads(line))
+                    except ValueError:
+                        continue
+                    if kind and os.environ.get("HERDR_WATCH_DEBUG"):
+                        log(f"event {kind} {d.get('pane_id')} {d.get('agent_status', '')}")
+                    if kind == "pane.agent_status_changed" and d.get("pane_id"):
+                        w.on_status(d["pane_id"], d.get("agent_status"), time.time())
+                    elif kind in LIFECYCLE:
+                        resubscribe = True
+        except OSError as e:
+            log(f"{e}; reconnecting in {backoff}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        finally:
+            s.close()
+
+
+def take_lock(wait=False):
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    f = open(LOCK, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if not wait:
+            f.close()
+            return None
+        f.seek(0)
+        log(f"waiting for the running instance (pid {f.read().strip() or '?'}) to exit")
+        fcntl.flock(f, fcntl.LOCK_EX)
+        log(f"lock taken (pid {os.getpid()})")
+    f.seek(0)
+    f.truncate()
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+    return f
+
+
+def ensure():
+    f = take_lock()
+    if not f:
+        print("herdr-watch: already running")
+        return 0
+    f.close()
+    RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(RUN_LOG, "a") as out:
+        p = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            start_new_session=True,
+        )
+    print(f"herdr-watch: started pid {p.pid}")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="herdr-watch",
+        description="Watch herdr/hc agents for stops, dialogs, API retries, ctx-handoff, and roadmaps.",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print actions instead of sending or logging")
+    parser.add_argument("--settle", type=float, default=30.0, metavar="SEC", help="Settle window in seconds (default: 30)")
+    parser.add_argument("--replay", metavar="FILE", help="Replay herdr socket event JSONL")
+    parser.add_argument("--hc-only", action="store_true", help="Run only the hc watcher loop")
+    parser.add_argument("--replay-hc", metavar="FILE", help="Replay hc event JSONL")
+    parser.add_argument("--ensure", action="store_true", help="Start detached instance if not already running")
+    parser.add_argument("--wait-lock", action="store_true", help="Block until existing watcher exits, then take lock")
+    args = parser.parse_args(argv)
+
+    if args.ensure:
+        return ensure()
+    if args.replay_hc:
+        replay_hc(HcWatcher(args.dry_run, args.settle), args.replay_hc)
+        return 0
+    exit_at = (
+        float(os.environ["HERDR_WATCH_EXIT_AFTER"]) + time.time() if os.environ.get("HERDR_WATCH_EXIT_AFTER") else None
+    )
+    if args.hc_only:
+        lock = None if args.dry_run else take_lock(wait=args.wait_lock)
+        if not args.dry_run and not lock:
+            log("already running; exiting")
+            return 0
+        try:
+            hc_live(HcWatcher(args.dry_run, args.settle), exit_at)
+        except KeyboardInterrupt:
+            pass
+        return 0
+    w = Watcher(args.dry_run, args.settle)
+    if args.replay:
+        replay(w, args.replay)
+        return 0
+    lock = take_lock(wait=args.wait_lock)
+    if not lock:
+        log("already running; exiting")
+        return 0
+    if os.environ.get("HERDR_WATCH_HC") != "0":
+        hc_thread(args.dry_run, args.settle, exit_at)
+    try:
+        live(w)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

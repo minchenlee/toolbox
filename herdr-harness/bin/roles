@@ -1,0 +1,953 @@
+#!/usr/bin/env python3
+"""roles: inspect and update the agent register (roles.json).
+
+Usage:
+  roles check [--offline] [--all] [--json]     read-only report; exit 1 on error, else 0
+  roles show <name> [--json]                   print one entry
+  roles put <name> [--role R] [--parent P] [--responsibility T] [--roadmap /abs/path] [--ticket ID]
+            [--brief PATH] [--handoff PATH] [--model ID] [--kind K] [--cwd PATH] [--space S] [--tab T]
+            [--note T] [--unset FIELD ...] [--dry-run]
+  roles retire <name> [--note T] [--dry-run]
+  roles unretire <name> [--role R] [--note T] [--dry-run]      lead orchestrator only
+
+Store: $ROLES_HOME/roles.json (defaults to $HERDR_HARNESS_HOME/roles.json).
+Log:   $ROLES_HOME/roles.jsonl (append-only SHA-256 audit log).
+
+Identity & authorization:
+  The caller is resolved from $HC_TERMINAL_ID (`hc get`), verified by checking that the
+  terminal's pid or foreground.pid is an ancestor of this process (cooperative guard).
+  - put (new entry): active orchestrator only; --parent defaults to caller (lead orchestrator
+    may specify another active orchestrator).
+  - put (known entry): entry itself (not role/parent), its parent, or lead orchestrator.
+  - retire: entry itself, its parent, or lead orchestrator.
+  - unretire / promote to orch / reparent: configured lead orchestrator only.
+
+Exit codes: 0 ok, 1 usage or check error, 2 refused, 3 roles.json modified concurrently.
+"""
+import argparse
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import ORCH_ROLES as SHARED_ORCH_ROLES  # noqa: E402
+from harness_config import harness_home, hc_core_up, lead_orchestrator, resolve_bin  # noqa: E402
+
+ORCH_ROLES = set(SHARED_ORCH_ROLES)
+ORCH_ROLES_NARROW = {"orch", "orchestrator"}
+WORKER_ROLES = {"dev", "res", "test", "des", "rev", "sync", "watch", "setup", "inbox"}
+NAME_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+TEXT_FIELDS = {
+    "role": "role",
+    "parent": "parent",
+    "responsibility": "responsibility",
+    "roadmap": "roadmap",
+    "ticket": "ticket",
+    "brief": "brief",
+    "handoff": "handoff",
+    "model": "model",
+    "kind": "kind",
+    "cwd": "cwd",
+    "space": "space",
+    "tab": "tab",
+    "note": "note",
+}
+NO_UNSET = {"role", "parent", "retired", "created"}
+SELF_LOCKED = {"role", "parent"}
+KNOWN_KEYS = set(TEXT_FIELDS.values()) | {
+    "created",
+    "retired",
+    "service",
+    "pane",
+    "terminal",
+    "address",
+    "status",
+    "closed",
+    "started",
+    "since",
+    "reactivated",
+    "task",
+    "name",
+    "request",
+    "workspace",
+    "round",
+    "for",
+    "effort",
+    "worktree",
+    "previous",
+    "changed",
+    "reopened",
+    "resumed",
+    "promoted",
+    "roadmaps",
+    "project",
+    "parked",
+    "resume",
+    "report",
+}
+SYNONYMS = [
+    ("retired", ("closed",)),
+    ("created", ("started", "since")),
+    ("address", ("pane", "terminal")),
+    ("space", ("workspace",)),
+]
+
+
+def real_home():
+    """Return the login home directory from passwd (ignoring $HOME overrides)."""
+    return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _default_real_root():
+    base = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    state = pathlib.Path(os.path.expanduser(base)) if base else real_home() / ".local" / "state"
+    return state / "herdr-harness"
+
+
+REAL_ROOT = _default_real_root()
+ROOT = harness_home("ROLES_HOME")
+LEAD = lead_orchestrator(ROOT)
+NAME, LOG, LOCK, TMP = "roles.json", "roles.jsonl", "roles.json.lock", ".roles.json.tmp-"
+TMP_RE = re.compile(re.escape(TMP) + r"\d+")
+ROLES = ROOT / NAME
+
+
+def open_root():
+    """Open ROOT once so path swaps cannot redirect subsequent file operations."""
+    try:
+        return os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return None
+
+
+DIRFD = open_root()
+
+
+def _ident(st):
+    return st.st_dev, st.st_ino
+
+
+def is_real_root():
+    """True unless a distinct state dir env var points to a different folder/roles.json."""
+    if not (os.environ.get("ROLES_HOME") or os.environ.get("HERDR_HARNESS_HOME")) or DIRFD is None:
+        return True
+    try:
+        if _ident(os.fstat(DIRFD)) == _ident(os.stat(REAL_ROOT)):
+            return True
+        real_file = _ident(os.stat(REAL_ROOT / NAME))
+    except OSError:
+        return False
+    try:
+        return _ident(os.stat(NAME, dir_fd=DIRFD)) == real_file
+    except OSError:
+        return False
+
+
+REAL = is_real_root()
+HC_BIN = resolve_bin("hc", None if REAL else "ROLES_HC_BIN", ROOT)
+PS_BIN = resolve_bin("ps", None if REAL else "ROLES_PS_BIN", ROOT)
+
+
+class Refuse(Exception):
+    def __init__(self, msg, code=2):
+        super().__init__(msg)
+        self.code = code
+
+
+def now():
+    if not REAL and os.environ.get("ROLES_NOW"):
+        return os.environ["ROLES_NOW"]
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def hc_json(*args, timeout=8):
+    use_test_hc = (not REAL) and bool(os.environ.get("ROLES_HC_BIN"))
+    if not use_test_hc and not hc_core_up():
+        return None
+    try:
+        r = subprocess.run([HC_BIN, *args, "--json"], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def ancestor_pids():
+    """Return this process pid and all of its ancestor pids via `ps -A`."""
+    try:
+        p = subprocess.run([PS_BIN, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if p.returncode != 0:
+        return set()
+    parent = {}
+    for line in p.stdout.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            parent[int(f[0])] = int(f[1])
+    if os.getpid() not in parent:
+        return set()
+    seen, pid = set(), os.getpid()
+    while pid and pid not in seen:
+        seen.add(pid)
+        pid = parent.get(pid)
+    return seen
+
+
+def caller():
+    """Return the verified hc terminal name for this process."""
+    tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not tid:
+        raise Refuse("no HC_TERMINAL_ID: a write needs a caller, so run roles in your own hc terminal")
+    d = hc_json("get", tid)
+    name = d.get("name") if isinstance(d, dict) and d.get("state") == "live" else None
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise Refuse(f"hc does not know a live, named terminal {tid}: no caller, nothing written")
+    fg = d.get("foreground") if isinstance(d.get("foreground"), dict) else {}
+    pids = {x for x in (d.get("pid"), fg.get("pid")) if type(x) is int and x > 1}
+    if not pids & ancestor_pids():
+        raise Refuse(
+            f"terminal {tid} ({name}) is not an ancestor of this process: run roles in your own hc "
+            f"terminal, not with another terminal's HC_TERMINAL_ID. Nothing written"
+        )
+    return name
+
+
+def open_plain(name, flags, mode=0o644, missing_ok=False):
+    """Open a regular non-symlink, single-link file inside DIRFD."""
+    if DIRFD is None:
+        raise Refuse(f"cannot open the folder {ROOT}. Nothing written")
+    for attempt in range(20):
+        try:
+            fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode, dir_fd=DIRFD)
+            break
+        except FileNotFoundError:
+            if missing_ok:
+                return None, None
+            if not flags & os.O_CREAT or attempt == 19:
+                raise Refuse(f"cannot open {ROOT / name}: no such file. Nothing written")
+            time.sleep(0.01)
+        except OSError as e:
+            why = "it is a link" if e.errno == errno.ELOOP else (e.strerror or str(e))
+            raise Refuse(f"cannot open {ROOT / name}: {why}. Nothing written")
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise Refuse(f"{ROOT / name} is not a plain file with one name (a folder, device, or hard link). Nothing written")
+    return fd, st
+
+
+def read_file(name, strict):
+    """Return (bytes, mode) or (None, None) when missing."""
+    if strict:
+        fd, st = open_plain(name, os.O_RDONLY, missing_ok=True)
+    elif DIRFD is None:
+        raise Refuse(f"cannot open the folder {ROOT}")
+    else:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC, dir_fd=DIRFD)
+            st = os.fstat(fd)
+        except FileNotFoundError:
+            fd = None
+        except OSError as e:
+            raise Refuse(f"cannot read {ROOT / name}: {e.strerror or e}")
+    if fd is None:
+        return None, None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            return f.read(), st.st_mode
+    except OSError as e:
+        raise Refuse(f"cannot read {ROOT / name}: {e.strerror or e}")
+
+
+def parse(raw):
+    """Strict JSON parsing rejecting duplicate keys, NaN, and Infinity."""
+    def pairs(items):
+        d = {}
+        for k, v in items:
+            if k in d:
+                raise ValueError(f'the key "{k}" is there twice')
+            d[k] = v
+        return d
+
+    def const(c):
+        raise ValueError(f"{c} is not JSON")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=const)
+
+
+def read_raw(strict=False):
+    """Return (bytes, dict, mode), refusing missing or malformed roles.json."""
+    raw, mode = read_file(NAME, strict)
+    if raw is None:
+        raise Refuse(f"cannot read {ROLES}: no such file. Nothing written")
+    try:
+        d = parse(raw)
+    except ValueError as e:
+        raise Refuse(f"{ROLES} is not valid UTF-8 JSON ({e}). Fix it by hand first; nothing written")
+    if not isinstance(d, dict) or any(not isinstance(v, dict) for v in d.values()):
+        raise Refuse(f"{ROLES} is not an object of objects. Fix it by hand first; nothing written")
+    return raw, d, mode
+
+
+def dump(d, raw):
+    text = json.dumps(d, ensure_ascii=False, indent=2, allow_nan=False)
+    return (text + ("\n" if raw.endswith(b"\n") else "")).encode("utf-8")
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def role_of(entry):
+    r = entry.get("role") if isinstance(entry, dict) else None
+    return r if isinstance(r, str) else None
+
+
+def is_date(v):
+    if not isinstance(v, str) or not DATE_RE.match(v):
+        return False
+    try:
+        datetime.date.fromisoformat(v[:10])
+        return True
+    except ValueError:
+        return False
+
+
+def ticket_retired(entry):
+    """Honor retired/closed dates and closed/retired status unless reactivated later."""
+    def latest(v):
+        days = []
+        for t in DATE_RE.findall(v) if isinstance(v, str) else []:
+            try:
+                days.append(datetime.date.fromisoformat(t))
+            except ValueError:
+                pass
+        return max(days) if days else None
+
+    marks = [latest(entry.get(k)) for k in ("retired", "closed") if entry.get(k)]
+    status = str(entry.get("status") or "").strip()
+    if status.lower().startswith(("closed", "retired")):
+        marks.append(latest(status))
+    if not marks:
+        return False
+    back = entry.get("reactivated")
+    m = DATE_RE.match(back.strip()) if isinstance(back, str) else None
+    try:
+        back = datetime.date.fromisoformat(m.group(0)) if m else None
+    except ValueError:
+        back = None
+    if back is None or any(d is None for d in marks):
+        return True
+    return back < max(marks)
+
+
+def is_retired(entry):
+    return bool(entry.get("retired")) or ticket_retired(entry)
+
+
+def active_orch(d, name):
+    e = d.get(name)
+    return isinstance(e, dict) and role_of(e) in ORCH_ROLES and not is_retired(e)
+
+
+# ---------- write ----------
+
+
+def check_role(role, by, current):
+    if role == current:
+        return
+    if role in ORCH_ROLES:
+        if by != LEAD:
+            raise Refuse(f"only {LEAD} registers or promotes an orchestrator (you are {by})")
+        if role not in ORCH_ROLES_NARROW:
+            raise Refuse("write the orchestrator role as orch (herdr-send and dorm require orch or orchestrator)")
+    elif role not in WORKER_ROLES:
+        raise Refuse(f"role must be one of: orch, {', '.join(sorted(WORKER_ROLES))}")
+
+
+def plan_put(d, name, by, changes, unset):
+    if not NAME_RE.fullmatch(name) or len(name) > 40:
+        raise Refuse(f"'{name}' is not an agent name (lowercase words joined by '-')")
+    old = d.get(name)
+    new_entry = old is None
+    if "role" in changes:
+        check_role(changes["role"], by, None if new_entry else old.get("role"))
+    if "roadmap" in changes and not os.path.isabs(changes["roadmap"]):
+        raise Refuse("--roadmap must be an absolute path (herdr-watch reads it as one)")
+    for k in unset:
+        if k not in KNOWN_KEYS or (k in NO_UNSET and not (k == "parent" and by == LEAD and not new_entry)):
+            raise Refuse(
+                f"--unset {k}: not a field roles can remove"
+                + (f" (only {LEAD} removes a parent)" if k == "parent" else "")
+            )
+        if k in changes:
+            raise Refuse(f"{k} is both set and unset")
+    if new_entry:
+        if not active_orch(d, by):
+            raise Refuse(f"only an active orchestrator registers an agent (you are {by})")
+        if "role" not in changes:
+            raise Refuse("a new entry needs --role")
+        if changes["role"] not in ORCH_ROLES:
+            changes.setdefault("parent", by)
+        if "parent" in changes:
+            if changes["parent"] != by and by != LEAD:
+                raise Refuse(f"you register your own workers: --parent must be {by}")
+            if not active_orch(d, changes["parent"]):
+                raise Refuse(f"parent '{changes['parent']}' is not an active orchestrator in the register")
+        changes = {**changes, "created": now()[:10]}
+    else:
+        if is_retired(old):
+            raise Refuse(f"{name} is retired and takes no write; only {LEAD} brings it back (roles unretire)")
+        if "parent" in changes and changes["parent"] != old.get("parent"):
+            if by != LEAD:
+                raise Refuse(f"only {LEAD} moves a known entry to another parent (you are {by})")
+            if changes["parent"] == name or not active_orch(d, changes["parent"]):
+                raise Refuse(f"parent '{changes['parent']}' is not another active orchestrator in the register")
+        touched = set(changes) | set(unset)
+        if by == name:
+            if touched & SELF_LOCKED and any(changes.get(k) != old.get(k) for k in touched & SELF_LOCKED):
+                raise Refuse("an agent does not change its own role or parent")
+        elif by != LEAD and old.get("parent") != by:
+            raise Refuse(
+                f"{name} is not yours: only {name}, its parent ({old.get('parent') or 'none'}), or {LEAD} writes it"
+            )
+    entry = dict(old or {})
+    logged = {}
+    for k, v in changes.items():
+        if entry.get(k) != v:
+            entry[k] = v
+            logged[k] = v
+    for k in unset:
+        if k in entry:
+            del entry[k]
+            logged[k] = None
+    return entry, logged
+
+
+def plan_retire(d, name, by, note):
+    old = d.get(name)
+    if old is None:
+        raise Refuse(f"unknown agent '{name}'")
+    if is_retired(old):
+        raise Refuse(f"{name} is already retired")
+    if by not in (name, LEAD) and old.get("parent") != by:
+        raise Refuse(
+            f"{name} is not yours: only {name}, its parent ({old.get('parent') or 'none'}), or {LEAD} retires it"
+        )
+    entry, logged, was = dict(old), {"retired": now()[:10]}, {}
+    if "reactivated" in entry:
+        was["reactivated"] = entry.pop("reactivated")
+        logged["reactivated"] = None
+    if note:
+        if not note.strip() or "\n" in note:
+            raise Refuse("--note must be one non-empty line")
+        logged["note"] = f"{old['note']} | {note}" if isinstance(old.get("note"), str) and old["note"] else note
+    entry.update({k: v for k, v in logged.items() if v is not None})
+    if not (entry.get("retired") and ticket_retired(entry)):
+        raise Refuse(f"{name} would not be retired for every reader after this; nothing written")
+    return entry, logged, was
+
+
+def plan_unretire(d, name, by, role, note):
+    old = d.get(name)
+    if old is None:
+        raise Refuse(f"unknown agent '{name}'")
+    if by != LEAD:
+        raise Refuse(f"only {LEAD} brings a retired entry back (you are {by})")
+    if not is_retired(old) and old.get("role") != "retired":
+        raise Refuse(f"{name} is not retired")
+    entry, logged, was = dict(old), {}, {}
+    drop = [k for k in ("retired", "closed", "reactivated") if k in entry]
+    if str(entry.get("status") or "").strip().lower().startswith(("closed", "retired")):
+        drop.append("status")
+    for k in drop:
+        was[k] = entry.pop(k)
+        logged[k] = None
+    if role is None and role_of(old) in (None, "retired"):
+        raise Refuse(f"{name} has the role 'retired' or no usable role: say what it is now with --role")
+    if role is not None:
+        check_role(role, by, None)
+        if entry.get("role") != role:
+            was["role"] = entry.get("role")
+            entry["role"] = logged["role"] = role
+    if note:
+        if not note.strip() or "\n" in note:
+            raise Refuse("--note must be one non-empty line")
+        entry["note"] = logged["note"] = (
+            f"{old['note']} | {note}" if isinstance(old.get("note"), str) and old["note"] else note
+        )
+    if is_retired(entry):
+        raise Refuse(f"{name} would still be retired after this; nothing written")
+    return entry, logged, was
+
+
+def log_read(strict):
+    raw, _ = read_file(LOG, strict)
+    events, bad = [], []
+    for i, line in enumerate((raw or b"").split(b"\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line.decode("utf-8"))
+        except ValueError:
+            e = None
+        if good_event(e):
+            events.append(e)
+        else:
+            bad.append(i)
+    return events, bad
+
+
+def good_event(e):
+    if not isinstance(e, dict) or not isinstance(e.get("op"), str):
+        return False
+    if e["op"] in ("done", "void") and not isinstance(e.get("ref"), str):
+        return False
+    return all(e.get(k) is None or isinstance(e[k], str) for k in ("eid", "prev", "sha", "ref"))
+
+
+def log_head(events):
+    void_ids = {e["ref"] for e in events if e["op"] == "void"}
+    for e in reversed(events):
+        if (
+            e["op"] not in ("void", "done")
+            and isinstance(e.get("sha"), str)
+            and (e.get("eid") is None or e["eid"] not in void_ids)
+        ):
+            return e
+    return None
+
+
+def reconcile(events, cur):
+    add = []
+    done = {e["ref"] for e in events if e["op"] == "done"}
+    while True:
+        head = log_head(events + add)
+        if head is None or head["sha"] == cur:
+            return add
+        if head.get("eid") and head["eid"] not in done and head.get("prev") == cur:
+            add.append(
+                {
+                    "v": 1,
+                    "kind": "role",
+                    "op": "void",
+                    "ref": head["eid"],
+                    "at": now(),
+                    "why": "no done line and the file has the bytes from before it: not applied, or applied and reverted",
+                }
+            )
+            continue
+        ev = {"v": 1, "kind": "role", "op": "drift", "prev": head["sha"], "sha": cur, "at": now()}
+        if head.get("eid"):
+            ev["after"] = head["eid"]
+        add.append(ev)
+        return add
+
+
+def log_append(events):
+    fd, st = open_plain(LOG, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+    try:
+        data = b"".join(json.dumps(e, ensure_ascii=False).encode("utf-8") + b"\n" for e in events)
+        if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+            data = b"\n" + data
+        while data:
+            data = data[os.write(fd, data) :]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def void(ev, why):
+    try:
+        log_append([{"v": 1, "kind": "role", "op": "void", "ref": ev["eid"], "at": now(), "why": why}])
+    except (OSError, Refuse):
+        pass
+
+
+def test_pause():
+    gate = os.environ.get("ROLES_TEST_PAUSE")
+    if REAL or not gate:
+        return
+    gd = os.open(gate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        os.close(
+            os.open("pause.reached", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=gd)
+        )
+        for _ in range(600):
+            try:
+                os.stat("pause.go", dir_fd=gd, follow_symlinks=False)
+                return
+            except FileNotFoundError:
+                time.sleep(0.05)
+    finally:
+        os.close(gd)
+
+
+def clean_temp():
+    for n in os.listdir(DIRFD):
+        if not TMP_RE.fullmatch(n):
+            continue
+        try:
+            st = os.stat(n, dir_fd=DIRFD, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                os.unlink(n, dir_fd=DIRFD)
+        except OSError:
+            pass
+
+
+def commit(raw, mode, d, name, entry, op, by, logged, was=None):
+    out = dict(d)
+    out[name] = entry
+    try:
+        data = dump(out, raw)
+        ok = parse(data) == out
+    except ValueError:
+        ok = False
+    if not ok:
+        raise Refuse("the new register would not read back as it was written; nothing written")
+    prev = sha(raw)
+    ev = {"v": 1, "kind": "role", "id": name, "op": op, "by": by, "via": "hc", "at": now(), "set": logged}
+    if was:
+        ev["was"] = was
+    ev.update({"eid": os.urandom(6).hex(), "prev": prev, "sha": sha(data)})
+    clean_temp()
+    tmp, made = f"{TMP}{os.getpid()}", False
+    try:
+        try:
+            fd = os.open(
+                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode & 0o777, dir_fd=DIRFD
+            )
+            made = True
+            with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), mode & 0o777)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            raise Refuse(f"cannot write the temp file {ROOT / tmp}: {e.strerror or e}. Nothing written")
+        try:
+            log_append(reconcile(log_read(strict=True)[0], prev) + [ev])
+        except OSError as e:
+            raise Refuse(f"cannot write the log {ROOT / LOG}: {e.strerror or e}. Nothing written")
+        try:
+            test_pause()
+            same = sha(read_file(NAME, strict=True)[0] or b"") == prev
+            if same:
+                os.replace(tmp, NAME, src_dir_fd=DIRFD, dst_dir_fd=DIRFD)
+                made = False
+        except (OSError, Refuse) as e:
+            void(ev, "the file was not replaced")
+            raise Refuse(f"{ROLES} was not replaced ({e}). Nothing written")
+        if not same:
+            void(ev, "roles.json changed while writing")
+            raise Refuse(
+                f"{ROLES} changed while roles was working (a hand edit?). Nothing written; run it again", 3
+            )
+    finally:
+        if made:
+            try:
+                os.unlink(tmp, dir_fd=DIRFD)
+            except OSError:
+                pass
+    try:
+        os.fsync(DIRFD)
+    except OSError as e:
+        print(f"roles: written, but the folder could not be synced ({e.strerror or e})", file=sys.stderr)
+    try:
+        log_append([{"v": 1, "kind": "role", "op": "done", "ref": ev["eid"], "at": now()}])
+    except (OSError, Refuse) as e:
+        print(
+            f"roles: written, but the done line could not be logged ({e}); if the file is later reverted, "
+            f"the next write will log it as void",
+            file=sys.stderr,
+        )
+
+
+def plan(a, d, by):
+    if a.cmd == "put":
+        changes = {key: getattr(a, flag) for flag, key in TEXT_FIELDS.items() if getattr(a, flag) is not None}
+        for k, v in changes.items():
+            if not v.strip() or "\n" in v:
+                raise Refuse(f"--{k} must be one non-empty line (use --unset {k} to remove it)")
+        return (*plan_put(d, a.name, by, changes, list(dict.fromkeys(a.unset or []))), None)
+    if a.cmd == "unretire":
+        return plan_unretire(d, a.name, by, a.role, a.note)
+    return plan_retire(d, a.name, by, a.note)
+
+
+def cmd_write(a):
+    by = caller()
+    if a.dry_run:
+        _, d, _ = read_raw()
+        _, logged, _ = plan(a, d, by)
+        if logged:
+            print(f"roles: dry run, nothing written. {a.cmd} {a.name} by {by}: {json.dumps(logged, ensure_ascii=False)}")
+        else:
+            print(f"roles: {a.name} already has these values; nothing written")
+        return 0
+    lk, _ = open_plain(LOCK, os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        raw, d, mode = read_raw(strict=True)
+        entry, logged, was = plan(a, d, by)
+        if not logged:
+            print(f"roles: {a.name} already has these values; nothing written")
+            return 0
+        commit(raw, mode, d, a.name, entry, a.cmd, by, logged, was)
+    finally:
+        os.close(lk)
+    print(f"ok {a.cmd} {a.name} by {by}: {json.dumps(logged, ensure_ascii=False)}")
+    return 0
+
+
+# ---------- read ----------
+
+
+def cmd_show(a):
+    _, d, _ = read_raw()
+    e = d.get(a.name)
+    if e is None:
+        raise Refuse(f"unknown agent '{a.name}'", 1)
+    if a.json:
+        print(json.dumps({a.name: e}, ensure_ascii=False, indent=1))
+    else:
+        print(f"{a.name}  ({'retired' if is_retired(e) else 'active'})")
+        for k, v in e.items():
+            print(f"  {k}: {v}")
+    return 0
+
+
+def check_log(cur):
+    try:
+        events, bad = log_read(strict=False)
+    except Refuse as e:
+        return [("warn", "log-unreadable", str(e), [LOG])]
+    out = []
+    if bad:
+        out.append(
+            ("warn", "log-bad-lines", "log lines that do not parse (a dead append); readers skip them", [f"line {i}" for i in bad])
+        )
+    todo = reconcile(events, cur)
+    lost = [e["ref"] for e in todo if e["op"] == "void"]
+    if lost:
+        out.append(
+            ("warn", "log-unapplied", "a logged write is not in roles.json (the run died); the next write marks it void", sorted(lost))
+        )
+    if any(e["op"] == "drift" for e in todo):
+        out.append(
+            ("warn", "log-drift", "roles.json does not have the bytes the log expects (a hand edit); the next write logs it", [cur[:12]])
+        )
+    return out
+
+
+def check(d, live, parked):
+    out = []
+
+    def add(level, code, text, names):
+        if names:
+            out.append((level, code, text, sorted(names)))
+
+    ent = d.items()
+    add("error", "bad-name", "the name is not lowercase words joined by '-'", [n for n, _ in ent if not NAME_RE.fullmatch(n)])
+    add("error", "no-role", "no role, or the role is not text", [n for n, e in ent if not (role_of(e) or "").strip()])
+    add("error", "bad-parent", "parent is not text (readers compare it with a name)", [n for n, e in ent if "parent" in e and not isinstance(e["parent"], str)])
+    add(
+        "error",
+        "bad-roadmap",
+        "roadmap is not an absolute path (herdr-watch cannot call the agent back)",
+        [n for n, e in ent if "roadmap" in e and not (isinstance(e["roadmap"], str) and os.path.isabs(e["roadmap"]))],
+    )
+    act = {n: e for n, e in ent if not is_retired(e)}
+    add(
+        "warn",
+        "half-retired",
+        "retired for ticket (closed / status) but with no `retired` key: herdr-watch, dorm, and ctx-handoff still treat it as active",
+        [n for n, e in ent if ticket_retired(e) and not e.get("retired")],
+    )
+    add(
+        "warn",
+        "reactivated",
+        "has `retired` and a `reactivated` that is not earlier: active for ticket, retired for other readers and frozen for roles",
+        [n for n, e in ent if e.get("retired") and e.get("reactivated") and not ticket_retired(e)],
+    )
+    add(
+        "warn",
+        "retired-orch",
+        "retired, but the role is orch / orchestrator: herdr-send --from-user does not look at retirement",
+        [n for n, e in ent if is_retired(e) and role_of(e) in ORCH_ROLES_NARROW],
+    )
+    add("warn", "retired-no-date", "`retired` is not text that starts with a real date", [n for n, e in ent if e.get("retired") and not is_date(e["retired"])])
+    add("warn", "role-as-state", "the role says retired; use the `retired` key", [n for n, e in ent if role_of(e) == "retired"])
+    add(
+        "warn",
+        "role-free-text",
+        "active entry whose role is not a known role",
+        [n for n, e in act.items() if role_of(e) is not None and role_of(e) not in ORCH_ROLES | WORKER_ROLES | {"retired"}],
+    )
+    add(
+        "warn",
+        "orch-narrow",
+        f"orchestrator for ticket / herdr-watch / hooks, but not for dorm or herdr-send (which knows {LEAD} by name): the role is not orch or orchestrator",
+        [n for n, e in act.items() if role_of(e) in ORCH_ROLES - ORCH_ROLES_NARROW],
+    )
+    add("warn", "parent-unknown", "active entry whose parent is not a name in the register", [n for n, e in act.items() if isinstance(e.get("parent"), str) and e["parent"] not in d])
+    add(
+        "warn",
+        "parent-retired",
+        "active entry whose parent is retired (its stop notices go nowhere)",
+        [n for n, e in act.items() if isinstance(e.get("parent"), str) and e["parent"] in d and is_retired(d[e["parent"]])],
+    )
+    add(
+        "warn",
+        "worker-no-parent",
+        "active worker with no parent (no lead: it can close its own tickets)",
+        [n for n, e in act.items() if role_of(e) not in ORCH_ROLES and not e.get("parent") and not e.get("service")],
+    )
+    unknown = {}
+    for n, e in ent:
+        for k in e:
+            if k not in KNOWN_KEYS:
+                unknown.setdefault(k, []).append(n)
+    for k, names in sorted(unknown.items()):
+        add("warn", "unknown-key", f"key `{k}` is not in the known list", names)
+    for main_k, others in SYNONYMS:
+        for o in others:
+            add("warn", "synonym", f"`{o}` says what `{main_k}` says; readers disagree on which one counts", [n for n, e in act.items() if o in e])
+    if live is not None:
+        add("warn", "live-unregistered", "live hc terminal with this name, but no entry", live - set(d))
+        add("warn", "live-retired", "live hc terminal, but its entry is retired", {n for n in live if n in d and is_retired(d[n])})
+    if parked is not None:
+        add("warn", "dorm-unregistered", "parked in dorm.json, but no entry", parked - set(d))
+    if live is not None and parked is not None:
+        add("warn", "gone", "active entry that is neither live nor in the dorm (retire it?)", set(act) - live - parked)
+    return out
+
+
+def cmd_check(a):
+    try:
+        raw, d, _ = read_raw()
+    except Refuse as e:
+        if a.json:
+            print(
+                json.dumps(
+                    {
+                        "file": str(ROLES),
+                        "errors": 1,
+                        "warnings": 0,
+                        "findings": [{"level": "error", "code": "unreadable", "text": str(e), "names": []}],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"roles check: {ROLES}\nerror unreadable: {e}")
+        return 1
+    live = parked = None
+    if not a.offline:
+        ls = hc_json("ls")
+        terms = ls.get("terminals") if isinstance(ls, dict) else None
+        if isinstance(terms, list):
+            live = {
+                t["name"]
+                for t in terms
+                if isinstance(t, dict) and t.get("state") == "live" and isinstance(t.get("name"), str) and t["name"]
+            }
+        try:
+            ag = json.loads((ROOT / "dorm.json").read_text(encoding="utf-8")).get("agents")
+            parked = set(ag) if isinstance(ag, dict) else None
+        except (OSError, ValueError, AttributeError):
+            parked = None
+    found = check(d, live, parked) + check_log(sha(raw))
+    errors = sum(1 for f in found if f[0] == "error")
+    retired = sum(1 for e in d.values() if is_retired(e))
+    if a.json:
+        print(
+            json.dumps(
+                {
+                    "file": str(ROLES),
+                    "entries": len(d),
+                    "retired": retired,
+                    "live": None if live is None else len(live),
+                    "parked": None if parked is None else len(parked),
+                    "errors": errors,
+                    "warnings": len(found) - errors,
+                    "findings": [{"level": lv, "code": c, "text": t, "names": n} for lv, c, t, n in found],
+                },
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+        return 1 if errors else 0
+    print(f"roles check: {ROLES}")
+    print(
+        f"  {len(d)} entries, {retired} retired; live hc terminals: {'not checked' if live is None else len(live)}; "
+        f"in dorm: {'not checked' if parked is None else len(parked)}"
+    )
+    for lv, c, t, names in found:
+        shown = names if a.all or len(names) <= 6 else names[:6] + [f"... +{len(names) - 6} (--all)"]
+        print(f"{lv:5} {c} ({len(names)}): {t}\n        {', '.join(shown)}")
+    print(f"{errors} error(s), {len(found) - errors} warning group(s)")
+    return 1 if errors else 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="roles", description="Check and write the agent register (roles.json)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check")
+    c.add_argument("--offline", action="store_true", help="do not ask hc or read dorm.json")
+    c.add_argument("--all", action="store_true", help="list every name")
+    c.add_argument("--json", action="store_true")
+    s = sub.add_parser("show")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    w = sub.add_parser("put")
+    w.add_argument("name")
+    for flag in TEXT_FIELDS:
+        w.add_argument(f"--{flag}")
+    w.add_argument("--unset", action="append", metavar="FIELD")
+    w.add_argument("--dry-run", action="store_true")
+    r = sub.add_parser("retire")
+    r.add_argument("name")
+    r.add_argument("--note")
+    r.add_argument("--dry-run", action="store_true")
+    u = sub.add_parser("unretire")
+    u.add_argument("name")
+    u.add_argument("--role")
+    u.add_argument("--note")
+    u.add_argument("--dry-run", action="store_true")
+    a = p.parse_args(argv)
+    try:
+        return {"check": cmd_check, "show": cmd_show, "put": cmd_write, "retire": cmd_write, "unretire": cmd_write}[a.cmd](a)
+    except Refuse as e:
+        print(f"roles: {e}", file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

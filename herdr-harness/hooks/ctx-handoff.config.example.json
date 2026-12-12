@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "thresholds": {
+    "worker": 320000,
+    "orch": 420000
+  },
+  "note_threshold": 230000,
+  "agent_thresholds": {},
+  "post_tool_every_seconds": 60,
+  "handoff_fresh_minutes": 60,
+  "inject_max_age_hours": 24
+}

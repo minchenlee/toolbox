@@ -1,0 +1,959 @@
+#!/usr/bin/env python3
+"""herdr-send: deliver a message to an agent in hc (herdr-core) or herdr with an id, header, and log.
+
+Usage:
+  herdr-send <agent-name|pane-id|hc:tN> <message> [--kind report|request|question|notice]
+             [--ticket <id>] [--from-user] [--ready-timeout SEC] [--if-idle] [--once]
+  herdr-send --status <id>
+  herdr-send --whoami
+  herdr-send --self-test        (isolated hc core + fake herdr; never touches real agents)
+
+Target lookup: `hc ls --json` in $HC_SESSION by name, or `hc:<address>`.
+Found -> hc path. Not found or hc unavailable -> herdr path.
+HERDR_SEND_HC=0 disables hc lookup. A core whose socket does not answer is skipped.
+
+Message header format:
+  [msg <id> · from <sender> · kind <kind>[ · ticket <id>][ · from USER via <sender>]]
+  <message>
+
+--from-user: allowed only for orchestrators (role orch/orchestrator in roles.json or configured
+  lead_orchestrator) with a verified ancestor terminal process.
+--ticket: ^[a-z0-9-]{1,64}$
+--once: hc path only, single attempt, no outbox or notifications (exit 4 not sent, 5 unknown).
+Exit codes: 0 delivered or queued (3 with --strict), 2 fallback to outbox, 1 usage/runtime error.
+"""
+import datetime
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import (  # noqa: E402
+    harness_home,
+    hc_core_up as _shared_hc_core_up,
+    is_temp_root,
+    lead_orchestrator,
+    resolve_bin,
+)
+
+ROOT = harness_home()
+OUTBOX = ROOT / "outbox"
+MESSAGES = ROOT / "messages"
+SENT = MESSAGES / "sent.jsonl"
+RECEIPTS = MESSAGES / "receipts.jsonl"
+HELD = MESSAGES / "held"
+FROM_USER = MESSAGES / "from-user.jsonl"
+KINDS = ("report", "request", "question", "notice")
+TICKET_RE = re.compile(r"^[a-z0-9-]{1,64}$")
+STRICT = False
+ORCH_ROLES = {"orch", "orchestrator"}
+TICK = float(os.environ.get("HERDR_SEND_TICK") or 1)
+
+TEST_ROOT = bool(os.environ.get("HERDR_HARNESS_HOME")) and is_temp_root(ROOT)
+HC_BIN = resolve_bin("hc", "HERDR_SEND_HC_BIN" if TEST_ROOT else None, ROOT)
+HERDR_BIN = resolve_bin("herdr", "HERDR_SEND_HERDR_BIN" if TEST_ROOT else None, ROOT)
+PS_BIN = resolve_bin("ps", None, ROOT)
+ROLES = ROOT / "roles.json"
+LABEL_BAD = re.compile(r"[^A-Za-z0-9:._@-]")
+
+
+def label(s):
+    return LABEL_BAD.sub("_", str(s or ""))[:64] or "unknown"
+
+
+HC_READY = (None, "idle", "done", "working", "error")
+HC_FALLBACK = {
+    "blocked": "target is blocked by a dialog",
+    "not_found": "agent not found",
+    "finished": "agent has exited",
+    "status_mismatch": "target not idle",
+    "unavailable": "hc core unavailable",
+    "machine_unknown": "hc machine unknown",
+}
+
+
+class Usage(Exception):
+    pass
+
+
+def now():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def sleep(sec):
+    time.sleep(sec * TICK)
+
+
+def herdr(*args, check=True):
+    p = subprocess.run([HERDR_BIN, *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    if check and p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip())
+    return p
+
+
+def hc(*args, timeout=30, info=None):
+    if info is not None:
+        info["started"] = False
+    if not hc_core_up():
+        return None, None
+    try:
+        p = subprocess.run(
+            [HC_BIN, args[0], "--json", *args[1:]],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None, None
+    except subprocess.SubprocessError:
+        if info is not None:
+            info["started"] = True
+        return None, None
+    if info is not None:
+        info["started"] = True
+    try:
+        d = json.loads(p.stdout) if p.stdout.strip() else None
+    except ValueError:
+        d = None
+    return p.returncode, d
+
+
+def hc_error(d):
+    e = (d or {}).get("error") if isinstance(d, dict) else None
+    return (e.get("kind"), e.get("message")) if isinstance(e, dict) else (None, None)
+
+
+def hc_core_up():
+    if TEST_ROOT and os.environ.get("HERDR_SEND_HC_BIN"):
+        return True
+    return _shared_hc_core_up()
+
+
+def text_digest(text):
+    """Return (normalized_len, sha256) matching herdr-receipt.py."""
+    import hashlib
+
+    norm = " ".join(text.split())
+    return len(norm), hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def hc_find(target):
+    if os.environ.get("HERDR_SEND_HC") == "0" or not hc_core_up():
+        return None
+    rc, d = hc("ls", timeout=5)
+    if rc != 0 or not isinstance(d, dict):
+        return None
+    addr = target[3:] if target.startswith("hc:") else None
+    for t in d.get("terminals") or []:
+        if t.get("state", "live") == "live" and (t.get("name") == target or (addr and t.get("address") == addr)):
+            return t
+    return None
+
+
+def ancestor_pids():
+    try:
+        p = subprocess.run([PS_BIN, "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    parent = {}
+    for line in p.stdout.splitlines():
+        f = line.split()
+        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            parent[int(f[0])] = int(f[1])
+    seen, pid = set(), os.getpid()
+    while pid and pid not in seen:
+        seen.add(pid)
+        pid = parent.get(pid)
+    return seen
+
+
+def proved(*pids):
+    pids = {x for x in pids if isinstance(x, int) and x > 1}
+    return bool(pids & ancestor_pids())
+
+
+def hc_self():
+    tid = os.environ.get("HC_TERMINAL_ID", "").strip()
+    if not tid:
+        return None
+    if not hc_core_up():
+        return f"hc:{tid}", False
+    rc, d = hc("get", tid, timeout=5)
+    name = d.get("name") if rc == 0 and isinstance(d, dict) else None
+    if not name:
+        return f"hc:{tid}", False
+    fg = d.get("foreground") if isinstance(d.get("foreground"), dict) else {}
+    return name, proved(d.get("pid"), fg.get("pid"))
+
+
+def get_agent(target):
+    try:
+        p = herdr("agent", "get", target, check=False)
+    except OSError:
+        return None
+    if p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout)["result"]["agent"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def status(target):
+    a = get_agent(target)
+    return (a.get("agent_status"), a.get("state_change_seq")) if a else (None, None)
+
+
+def visible(target):
+    try:
+        p = herdr("agent", "read", target, "--source", "visible", "--lines", "15", check=False)
+        return p.stdout if p.returncode == 0 else ""
+    except OSError:
+        return ""
+
+
+def sender(ask_herdr=True):
+    me = hc_self()
+    if me:
+        lbl, ok = me
+        return (None if lbl.startswith("hc:") else lbl), lbl, ok
+    pane = os.environ.get("HERDR_PANE_ID")
+    if pane and ask_herdr:
+        try:
+            for a in json.loads(herdr("agent", "list").stdout)["result"]["agents"]:
+                if a.get("pane_id") == pane and a.get("name"):
+                    return a["name"], a["name"], proved(a.get("pid"))
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
+            pass
+    if pane:
+        try:
+            for name, r in json.loads(ROLES.read_text(encoding="utf-8")).items():
+                if isinstance(r, dict) and r.get("pane") == pane and not r.get("retired"):
+                    return name, name, False
+        except (OSError, ValueError, AttributeError):
+            pass
+    explicit = os.environ.get("HERDR_SENDER", "").strip()
+    if explicit:
+        return None, explicit, False
+    return None, pane or "unknown", False
+
+
+def is_orch(name):
+    if not name:
+        return False
+    if name == lead_orchestrator(ROOT):
+        return True
+    try:
+        roles = json.loads(ROLES.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    r = roles.get(name) if isinstance(roles, dict) else None
+    return isinstance(r, dict) and r.get("role") in ORCH_ROLES
+
+
+def append_jsonl(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+class Send:
+    def __init__(self, mid, frm, target, kind, ticket, from_user):
+        self.rec = {
+            "id": mid,
+            "from": frm,
+            "to": target,
+            "kind": kind,
+            "ticket": ticket,
+            "fromUser": from_user,
+            "at": now(),
+            "result": None,
+        }
+
+    def finish(self, result, code, text, agent=None):
+        self.rec["result"] = result
+        if agent:
+            self.rec.update(
+                toPane=agent.get("pane_id"),
+                toAgent=agent.get("agent"),
+                toSeq=agent.get("state_change_seq"),
+            )
+        append_jsonl(SENT, self.rec)
+        if result == "queued":
+            via = " via hc" if self.rec.get("via") == "hc" else ""
+            print(
+                f"herdr-send: queued id={self.rec['id']}{via} "
+                f"(target is busy; usually read within seconds -- do not resend or poll --status)"
+            )
+            sys.exit(3 if STRICT else 0)
+        print(f"herdr-send: {text} id={self.rec['id']}")
+        sys.exit(code)
+
+
+def fallback(s, target, msg, reason, agent=None):
+    _fallback(s, target, msg, reason, agent)
+
+
+def _fallback(s, target, msg, reason, agent=None):
+    OUTBOX.mkdir(parents=True, exist_ok=True)
+    box = OUTBOX / f"{target.replace(':', '_')}.md"
+    with open(box, "a", encoding="utf-8") as f:
+        f.write(f"\n## {now()} -- undelivered ({reason})\n\n{msg}\n")
+    if not os.environ.get("HERDR_SEND_NO_NOTIFY") and sys.platform == "darwin" and shutil.which("osascript"):
+        text = f"{target}: {reason}. Message saved to outbox."
+        try:
+            subprocess.run(
+                ["osascript", "-e", f'display notification {json.dumps(text)} with title "herdr-send"'],
+                capture_output=True,
+            )
+        except OSError:
+            pass
+    s.finish("fallback", 2, f"fallback ({reason}) -> {box}", agent)
+
+
+ONCE_NOT_SENT, ONCE_UNKNOWN = 4, 5
+
+
+def not_sent(s, reason):
+    s.finish("failed", ONCE_NOT_SENT, f"not sent (--once: {reason})")
+
+
+def unconfirmed(s, reason):
+    s.finish("unknown", ONCE_UNKNOWN, f"unknown (--once: {reason}; it may have arrived, do not resend)")
+
+
+def hc_read_by_turn(e):
+    if e.get("via") != "hc" or e.get("toTurn") is None:
+        return None
+    rc, d = hc("get", e.get("toHc") or e["to"], timeout=10)
+    if rc != 0 or not isinstance(d, dict):
+        return None
+    turn, st = d.get("turn") or 0, (d.get("status") or {}).get("state")
+    if turn >= e["toTurn"] + 2 or (turn > e["toTurn"] and st != "working"):
+        return d.get("name") or d.get("address")
+    return None
+
+
+def cmd_status(mid):
+    sent = [e for e in read_jsonl(SENT) if e.get("id") == mid]
+    if not sent:
+        print(f"herdr-send: unknown message id {mid}", file=sys.stderr)
+        sys.exit(1)
+    e = sent[-1]
+    reads = [r for r in read_jsonl(RECEIPTS) if r.get("id") == mid and r.get("state") == "read"]
+    if reads:
+        r = reads[0]
+        print(f"read {r.get('at')} (by {r.get('by')}{', via ' + r['via'] if r.get('via') else ''})")
+        return
+    if e.get("result") == "queued" and e.get("via") == "hc":
+        by = hc_read_by_turn(e)
+        if by:
+            at = now()
+            append_jsonl(RECEIPTS, {"id": mid, "by": by, "at": at, "state": "read", "via": "turn"})
+            print(f"read {at} (by turn: {by} finished the turn the message was queued in)")
+            return
+    elif e.get("result") == "queued" and e.get("toSeq") is not None:
+        a = get_agent(e.get("toPane") or e["to"])
+        if a and (a.get("state_change_seq") or 0) - e["toSeq"] >= 2:
+            at = now()
+            append_jsonl(
+                RECEIPTS,
+                {"id": mid, "by": a.get("name") or a.get("pane_id"), "at": at, "state": "read", "via": "state"},
+            )
+            print(f"read {at} (by state: target went idle and back to working)")
+            return
+    print(f"{e.get('result')} {e.get('at')} -> {e.get('to')}")
+
+
+def parse(argv):
+    opts = {
+        "kind": "request",
+        "ticket": None,
+        "from_user": False,
+        "ready_timeout": 120,
+        "status": None,
+        "if_idle": False,
+        "strict": False,
+        "once": False,
+    }
+    pos, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--kind", "--ticket", "--ready-timeout", "--status"):
+            if i + 1 >= len(argv):
+                raise Usage(f"{a} needs a value")
+            opts[a[2:].replace("-", "_")] = argv[i + 1]
+            i += 2
+        elif a in ("--from-user", "--if-idle", "--strict", "--once"):
+            opts[a[2:].replace("-", "_")] = True
+            i += 1
+        elif a.startswith("--"):
+            raise Usage(f"unknown option {a}")
+        else:
+            pos.append(a)
+            i += 1
+    if opts["status"]:
+        return opts, pos
+    if len(pos) != 2:
+        raise Usage("need <target> <message>")
+    if opts["kind"] not in KINDS:
+        raise Usage(f"--kind must be one of {'|'.join(KINDS)}")
+    if opts["ticket"] is not None and not TICKET_RE.match(opts["ticket"]):
+        raise Usage(f"--ticket must match [a-z0-9-] (1-64 chars), e.g. app-auth; got {opts['ticket'][:40]!r}")
+    try:
+        opts["ready_timeout"] = int(opts["ready_timeout"])
+    except ValueError:
+        raise Usage("--ready-timeout must be a number of seconds")
+    return opts, pos
+
+
+def lazy_minutes():
+    if os.environ.get("HERDR_SEND_LAZY_NOTICE", "1") == "0":
+        return None
+    try:
+        return float(os.environ.get("HERDR_SEND_LAZY_MIN", "60"))
+    except ValueError:
+        return 60.0
+
+
+def held_path(term):
+    return HELD / (term.replace(":", "_").replace("/", "_") + ".jsonl")
+
+
+def hold(s, term, msg, idle_min):
+    append_jsonl(held_path(term), {"id": s.rec["id"], "at": now(), "msg": msg})
+    s.rec.update(heldFor=term, idleMin=round(idle_min))
+    s.rec["result"] = "held"
+    append_jsonl(SENT, s.rec)
+    print(
+        f"herdr-send: held id={s.rec['id']} (target idle {round(idle_min)} min; "
+        f"will be delivered with next message or user prompt -- do not resend)"
+    )
+    sys.exit(0)
+
+
+def take_held(term):
+    p = held_path(term)
+    claim = p.with_name(p.name + f".take-{os.getpid()}")
+    try:
+        os.rename(p, claim)
+    except OSError:
+        return []
+    rows = read_jsonl(claim)
+    done = HELD / "delivered"
+    done.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(claim, done / f"{p.stem}-{int(time.time() * 1000)}.jsonl")
+    except OSError:
+        pass
+    return [r["msg"] for r in rows if isinstance(r, dict) and isinstance(r.get("msg"), str)]
+
+
+def send_hc(s, target, t, msg, opts):
+    addr = t.get("address") or target
+    s.rec.update(via="hc", toHc=addr, toAgent=t.get("agent"))
+    once = opts.get("once")
+
+    def fb(s_obj, tgt, m, reason, agent=None):
+        if once:
+            not_sent(s_obj, reason)
+        _fallback(s_obj, tgt, m, reason, agent)
+
+    deadline = time.time() + opts["ready_timeout"] * TICK
+    while True:
+        rc, d = hc("get", addr, timeout=10)
+        if rc is None:
+            fb(s, target, msg, "hc did not answer")
+        if rc != 0 or not isinstance(d, dict) or "error" in d:
+            kind, _ = hc_error(d)
+            fb(s, target, msg, HC_FALLBACK.get(kind, "agent not found"))
+        if d.get("state") != "live":
+            fb(s, target, msg, "agent has exited")
+        st = (d.get("status") or {}).get("state")
+        if st == "blocked":
+            s.rec.update(toStatus=st, toTurn=d.get("turn"))
+            fb(s, target, msg, "target is blocked by a dialog")
+        if opts["if_idle"] and st not in (None, "idle", "done"):
+            s.rec.update(toStatus=st, toTurn=d.get("turn"))
+            fb(s, target, msg, f"target not idle (status {st})")
+        if st in HC_READY:
+            break
+        if time.time() > deadline:
+            fb(s, target, msg, f"target not ready (status {st})")
+        sleep(3)
+    s.rec.update(toStatus=st, toTurn=d.get("turn"))
+    term = "hc:" + str(d.get("address") or addr)
+    lazy = lazy_minutes()
+    if (
+        lazy is not None
+        and not once
+        and opts["kind"] in ("notice", "report")
+        and not opts["from_user"]
+        and st in ("idle", "done")
+        and isinstance(d.get("status_ms"), (int, float))
+    ):
+        idle_min = (time.time() * 1000 - d["status_ms"]) / 60000
+        if idle_min >= lazy:
+            hold(s, term, msg, idle_min)
+    held = [] if once else take_held(term)
+    if held:
+        s.rec["withHeld"] = len(held)
+        msg = "\n\n".join(held + [msg])
+    ran = {}
+    rc, r = hc("send", addr, msg, timeout=90, info=ran)
+    if rc == 0 and isinstance(r, dict) and "error" not in r:
+        if isinstance(r.get("turn"), int):
+            s.rec["toTurn"] = r["turn"]
+        if st == "working":
+            s.finish("queued", 3, "queued via hc (target was working)")
+        s.finish("delivered", 0, f"delivered via hc (status {st or 'none'} -> {r.get('status') or 'none'})")
+    kind, emsg = hc_error(r)
+    if rc is None:
+        if once and not ran.get("started"):
+            not_sent(s, "hc could not start the send")
+        if once:
+            unconfirmed(s, "hc did not answer the send")
+        fb(s, target, msg, "hc did not answer")
+    if kind in HC_FALLBACK:
+        reason = HC_FALLBACK[kind] + (f": {emsg}" if kind == "status_mismatch" and emsg else "")
+        fb(s, target, msg, reason)
+    print(f"herdr-send: hc send failed (exit {rc}, {kind or 'no error kind'}: {emsg or r})", file=sys.stderr)
+    if once:
+        unconfirmed(s, f"hc answered the send with {kind or 'no error kind'}")
+    s.finish("error", 1, "hc error")
+
+
+def main():
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    mid = secrets.token_hex(4)
+    if sys.argv[1:] == ["--whoami"]:
+        print(sender()[1])
+        return
+    if sys.argv[1:] == ["--self-test"]:
+        sys.exit(self_test())
+    try:
+        opts, pos = parse(sys.argv[1:])
+    except Usage as e:
+        print(__doc__, file=sys.stderr)
+        print(f"herdr-send: {e}", file=sys.stderr)
+        print(f"herdr-send: usage error id={mid}")
+        sys.exit(1)
+    if opts["status"]:
+        return cmd_status(opts["status"])
+    global STRICT
+    STRICT = opts["strict"]
+    target, body = pos
+    name, frm, ok = sender(ask_herdr=not opts["once"])
+    frm = label(frm)
+    if opts["from_user"] and not (ok and is_orch(name)):
+        why = (
+            ""
+            if ok or not is_orch(name)
+            else (
+                " (cannot verify: the orchestrator's terminal is not a parent "
+                "of this process; HERDR_PANE_ID / HC_TERMINAL_ID do not count)"
+            )
+        )
+        print(
+            f"herdr-send: --from-user is only for orchestrators (role orch in roles.json); sender is {frm}{why}",
+            file=sys.stderr,
+        )
+        print(f"herdr-send: rejected id={mid}")
+        sys.exit(1)
+    head = f"[msg {mid} · from {frm} · kind {opts['kind']}"
+    if opts["ticket"]:
+        head += f" · ticket {opts['ticket']}"
+    if opts["from_user"]:
+        head += f" · from USER via {frm}"
+    msg = f"{head}]\n{body}"
+    s = Send(mid, frm, target, opts["kind"], opts["ticket"], opts["from_user"])
+    t = hc_find(target)
+    if opts["once"] and not t:
+        s.rec["once"] = True
+        not_sent(s, f"no live hc terminal {label(target)}")
+    if opts["from_user"]:
+        if t:
+            term = "hc:" + (t.get("address") or "")
+        else:
+            a0 = None if target.startswith("hc:") else get_agent(target)
+            term = a0.get("pane_id") if a0 else None
+        n, sha = text_digest(msg)
+        append_jsonl(
+            FROM_USER,
+            {"id": mid, "from": frm, "to": target, "term": term, "n": n, "sha": sha, "at": now()},
+        )
+
+    if opts["once"]:
+        s.rec["once"] = True
+        return send_hc(s, target, t, msg, opts)
+    if t:
+        return send_hc(s, target, t, msg, opts)
+    if target.startswith("hc:"):
+        fallback(s, target, msg, "agent not found")
+
+    deadline = time.time() + opts["ready_timeout"] * TICK
+    while True:
+        a = get_agent(target)
+        st = a.get("agent_status") if a else None
+        if a is None:
+            fallback(s, target, msg, "agent not found")
+        if st in ("idle", "done", "working"):
+            break
+        if st == "blocked":
+            fallback(s, target, msg, "target is blocked by a dialog", a)
+        if time.time() > deadline:
+            fallback(s, target, msg, f"target not ready (status {st})", a)
+        sleep(3)
+
+    was_working = st == "working"
+    probe = head[:40]
+    for attempt in (1, 2):
+        if attempt == 2 and any(
+            r.get("id") == mid and r.get("state") == "read" for r in read_jsonl(RECEIPTS)[-2000:]
+        ):
+            s.finish("delivered", 0, "delivered (read receipt; not sent again)", a)
+        herdr("agent", "prompt", target, msg, check=False)
+        if was_working:
+            s.finish("queued", 3, "queued (target was working)", a)
+        for _ in range(10):
+            sleep(1)
+            st2, _ = status(target)
+            if st2 is None:
+                fallback(s, target, msg, "agent disappeared after send", a)
+            if st2 in ("working", "blocked"):
+                s.finish("delivered", 0, f"delivered (status {st2})", a)
+        if probe in visible(target):
+            herdr("agent", "send-keys", target, "enter", check=False)
+            sleep(3)
+            if status(target)[0] in ("working", "blocked"):
+                s.finish("delivered", 0, "delivered after pressing Enter", a)
+        print(f"herdr-send: no activity after attempt {attempt}", file=sys.stderr)
+    fallback(s, target, msg, "no activity after 2 attempts", a)
+
+
+# ---------------------------------------------------------------- self-test
+
+FAKE_HERDR = r'''#!/usr/bin/env python3
+import json, os, sys
+P = os.environ["SELFTEST_HERDR_STATE"]
+s = json.load(open(P))
+a = sys.argv[1:]
+def save(): json.dump(s, open(P, "w"))
+def find(t): return next((x for x in s["agents"] if t in (x["name"], x["pane_id"])), None)
+if a[:2] == ["agent", "list"]:
+    print(json.dumps({"result": {"agents": s["agents"]}})); sys.exit(0)
+if a[:2] == ["agent", "get"]:
+    x = find(a[2])
+    if not x: print("not found", file=sys.stderr); sys.exit(1)
+    print(json.dumps({"result": {"agent": x}})); sys.exit(0)
+if a[:2] == ["agent", "prompt"]:
+    x = find(a[2]); s.setdefault("prompts", []).append({"to": a[2], "text": a[3]})
+    if x: x["agent_status"] = "working"; x["state_change_seq"] += 1
+    save(); sys.exit(0)
+if a[:2] in (["agent", "read"], ["agent", "send-keys"]):
+    sys.exit(0)
+print("fake herdr: unsupported " + " ".join(a), file=sys.stderr); sys.exit(1)
+'''
+
+FAKE_HC = r'''#!/bin/sh
+case "$1" in
+  get) [ -n "$SELFTEST_HC_GET" ] && { printf '%s\n' "$SELFTEST_HC_GET"; exit 0; } ;;
+  send) [ -n "$SELFTEST_HC_SEND" ] && { echo "$*" >> "$SELFTEST_HC_SENDLOG"; printf '%s\n' "$SELFTEST_HC_SEND"; exit "${SELFTEST_HC_RC:-0}"; } ;;
+  ls) [ -n "$SELFTEST_HC_LS" ] && { printf '%s\n' "$SELFTEST_HC_LS"; exit 0; } ;;
+esac
+exec "$SELFTEST_REAL_HC" "$@"
+'''
+
+
+def self_test():
+    session = os.environ.get("HERDR_SEND_TEST_SESSION") or "herdr-send-selftest"
+    if not session or session == "default":
+        print("self-test: refusing the default hc core", file=sys.stderr)
+        return 1
+    real_hc = shutil.which("hc")
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="herdr-send-selftest-"))
+    root, bindir = tmp / "harness-state", tmp / "bin"
+    root.mkdir()
+    bindir.mkdir()
+    (root / "roles.json").write_text(
+        json.dumps(
+            {
+                "st-orch": {"role": "orch"},
+                "st-hc-dev": {"role": "dev"},
+                "st-herdr-dev": {"role": "dev", "parent": "st-orch"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (bindir / "herdr").write_text(FAKE_HERDR)
+    (bindir / "herdr").chmod(0o755)
+    (bindir / "hc-fake").write_text(FAKE_HC)
+    (bindir / "hc-fake").chmod(0o755)
+    hstate = tmp / "herdr.json"
+    hstate.write_text(
+        json.dumps(
+            {
+                "agents": [
+                    {
+                        "name": "st-herdr-dev",
+                        "pane_id": "w9:p2",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "state_change_seq": 1,
+                    },
+                    {
+                        "name": "st-orch",
+                        "pane_id": "w9:p1",
+                        "agent": "claude",
+                        "agent_status": "idle",
+                        "state_change_seq": 1,
+                    },
+                ]
+            }
+        )
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "HERDR_HARNESS_HOME": str(root),
+        "HC_SESSION": session,
+        "SELFTEST_HERDR_STATE": str(hstate),
+        "HERDR_SEND_TICK": "0.05",
+        "HERDR_SEND_NO_NOTIFY": "1",
+        "HERDR_PANE_ID": "w9:p1",
+        "SELFTEST_REAL_HC": real_hc or "hc",
+        "SELFTEST_HC_SENDLOG": str(tmp / "hcsend.log"),
+    }
+    for k in ("HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SCOPE", "HERDR_SEND_HC", "HERDR_SEND_HC_BIN", "HERDR_SENDER"):
+        env.pop(k, None)
+    results, started = [], []
+
+    def run(*args, extra=None):
+        return subprocess.run(
+            [sys.executable, os.path.abspath(__file__), *args],
+            capture_output=True,
+            text=True,
+            env={**env, **(extra or {})},
+            timeout=120,
+        )
+
+    def hcx(*args):
+        return subprocess.run(
+            [real_hc, args[0], "--json", *args[1:]], capture_output=True, text=True, env=env, timeout=30
+        )
+
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"{'PASS' if ok else 'FAIL'}  {name}{'' if ok else '  -- ' + detail}")
+
+    def mid_of(p):
+        m = re.search(r"id=([0-9a-f]{8})", p.stdout)
+        return m.group(1) if m else None
+
+    def sent():
+        return read_jsonl(root / "messages/sent.jsonl")
+
+    try:
+        if not real_hc:
+            check("hc on PATH", False, "hc not found")
+            return 1
+        log = tmp / "st-hc-dev.log"
+        prog = tmp / "fake-agent.sh"
+        prog.write_text('#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\n" "$line" >> "$1"; done\n')
+        prog.chmod(0o755)
+        for name, argv in (("st-hc-dev", [str(prog), str(log)]), ("st-orch-hc", ["sh", "-c", "sleep 600"])):
+            hcx("rm", name)
+            p = hcx("run", "--bg", "--no-parent", "--no-notify", "--name", name, "--", *argv)
+            ok = p.returncode == 0
+            check(f"start {name} in core {session}", ok, p.stdout + p.stderr)
+            if not ok:
+                return 1
+            started.append(name)
+        me = json.loads(hcx("get", "st-orch-hc").stdout)["address"]
+
+        p = run(
+            "st-hc-dev",
+            "hc test\nline two",
+            "--kind",
+            "notice",
+            "--ticket",
+            "hc-msg-test",
+            extra={"HC_TERMINAL_ID": me},
+        )
+        mid = mid_of(p)
+        want = [f"[msg {mid} · from st-orch-hc · kind notice · ticket hc-msg-test]", "hc test", "line two"]
+        got = []
+        for _ in range(60):
+            got = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+            if len(got) >= 3:
+                break
+            time.sleep(0.25)
+        check("hc target: exit 0", p.returncode == 0, p.stdout + p.stderr)
+        check("hc target: header + body typed in order", got[-3:] == want, f"got {got!r}")
+        e = next((x for x in sent() if x.get("id") == mid), {})
+        check(
+            "hc target: sent.jsonl via hc",
+            e.get("via") == "hc" and e.get("result") == "delivered" and e.get("from") == "st-orch-hc",
+            json.dumps(e, ensure_ascii=False),
+        )
+        check("--whoami in hc", run("--whoami", extra={"HC_TERMINAL_ID": me}).stdout.strip() == "st-orch-hc")
+        st = run("--status", mid)
+        check("--status of an hc send", st.returncode == 0 and st.stdout.startswith("delivered"), st.stdout + st.stderr)
+
+        addr = json.loads(hcx("get", "st-hc-dev").stdout)["address"]
+        p = run(f"hc:{addr}", "by address")
+        check("hc:<address> target: exit 0", p.returncode == 0, p.stdout + p.stderr)
+
+        p = run("st-herdr-dev", "herdr test")
+        mid = mid_of(p)
+        prompts = json.loads(hstate.read_text()).get("prompts", [])
+        check("herdr target: exit 0", p.returncode == 0, p.stdout + p.stderr)
+        check(
+            "herdr target: header from the herdr pane",
+            bool(prompts) and prompts[-1]["text"] == f"[msg {mid} · from st-orch · kind request]\nherdr test",
+            repr(prompts[-1:]),
+        )
+        e = next((x for x in sent() if x.get("id") == mid), {})
+        check("herdr target: sent.jsonl has no via", "via" not in e and e.get("result") == "delivered", json.dumps(e))
+
+        p = run("st-nobody", "x")
+        check("unknown target: exit 2 + outbox", p.returncode == 2 and (root / "outbox/st-nobody.md").exists(), p.stdout)
+        p = run("hc:t999", "x")
+        check("hc:<missing address>: exit 2", p.returncode == 2, p.stdout)
+
+        fake = {"HERDR_SEND_HC_BIN": str(bindir / "hc-fake")}
+
+        def live(state):
+            return json.dumps(
+                {
+                    "address": addr,
+                    "name": "st-hc-dev",
+                    "state": "live",
+                    "turn": 4,
+                    "status": None if state is None else {"app": "x", "state": state},
+                }
+            )
+
+        p = run("st-hc-dev", "x", extra={**fake, "SELFTEST_HC_GET": live("blocked"), "SELFTEST_HC_SEND": "{}"})
+        typed = (tmp / "hcsend.log").exists()
+        check("hc blocked: exit 2, nothing typed", p.returncode == 2 and not typed, p.stdout)
+        p = run(
+            "st-hc-dev",
+            "x",
+            extra={
+                **fake,
+                "SELFTEST_HC_GET": live("working"),
+                "SELFTEST_HC_SEND": '{"started":true,"status":"working","turn":4}',
+            },
+        )
+        mid = mid_of(p)
+        e = next((x for x in sent() if x.get("id") == mid), {})
+        check(
+            "hc working: exit 0 queued, toTurn kept",
+            p.returncode == 0 and e.get("result") == "queued" and e.get("toTurn") == 4,
+            p.stdout,
+        )
+        n_sends = len((tmp / "hcsend.log").read_text().splitlines())
+        p = run(
+            "st-hc-dev",
+            "x",
+            "--if-idle",
+            extra={**fake, "SELFTEST_HC_GET": live("working"), "SELFTEST_HC_SEND": "{}"},
+        )
+        n_after = len((tmp / "hcsend.log").read_text().splitlines())
+        check("--if-idle + working: exit 2, nothing typed", p.returncode == 2 and n_after == n_sends, p.stdout)
+        p = run(
+            "st-hc-dev",
+            "x",
+            "--if-idle",
+            extra={
+                **fake,
+                "SELFTEST_HC_GET": live("done"),
+                "SELFTEST_HC_SEND": '{"started":true,"status":"working","turn":4}',
+            },
+        )
+        check("--if-idle + done: exit 0", p.returncode == 0, p.stdout)
+        p = run(
+            "st-hc-dev",
+            "x",
+            extra={
+                **fake,
+                "SELFTEST_HC_GET": live("idle"),
+                "SELFTEST_HC_SEND": '{"error":{"kind":"blocked","message":"blocked"}}',
+                "SELFTEST_HC_RC": "10",
+            },
+        )
+        check("hc send says blocked (race): exit 2", p.returncode == 2, p.stdout)
+        p = run(
+            "st-hc-dev",
+            "x",
+            extra={
+                **fake,
+                "SELFTEST_HC_GET": live("idle"),
+                "SELFTEST_HC_SEND": '{"error":{"kind":"invalid_params","message":"bad"}}',
+                "SELFTEST_HC_RC": "2",
+            },
+        )
+        check("hc invalid_params: exit 1", p.returncode == 1, p.stdout)
+        p = run("st-hc-dev", "x", "--ready-timeout", "1", extra={**fake, "SELFTEST_HC_GET": live("starting")})
+        check("hc status never ready: exit 2", p.returncode == 2 and "not ready" in p.stdout, p.stdout)
+
+        e = {"via": "hc", "toHc": addr, "to": "st-hc-dev", "toTurn": 3, "result": "queued", "id": "0000beef", "at": now()}
+        append_jsonl(root / "messages/sent.jsonl", e)
+        p = run("--status", "0000beef", extra={**fake, "SELFTEST_HC_GET": live("idle")})
+        check("--status: hc queued -> read by turn", p.stdout.startswith("read"), p.stdout + p.stderr)
+
+        hs = json.loads(hstate.read_text())
+        hs["agents"][0]["agent_status"] = "idle"
+        hstate.write_text(json.dumps(hs))
+        p = run("st-herdr-dev", "no hc", extra={"HERDR_SEND_HC_BIN": str(tmp / "no-such-hc")})
+        check("hc missing: herdr path, exit 0", p.returncode == 0, p.stdout + p.stderr)
+    finally:
+        for name in started:
+            hcx("kill", name)
+            hcx("rm", name)
+        shutil.rmtree(tmp, ignore_errors=True)
+    bad = results.count(False)
+    print(f"self-test: {len(results) - bad}/{len(results)} passed (hc core {session}; fake herdr)")
+    return 0 if bad == 0 else 1
+
+
+if __name__ == "__main__":
+    main()

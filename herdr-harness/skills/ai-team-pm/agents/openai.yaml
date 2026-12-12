@@ -1,0 +1,4 @@
+interface:
+  display_name: "AI Team PM"
+  short_description: "Route and lead AI work with bounded autonomy"
+  default_prompt: "Use $ai-team-pm to choose and lead the smallest useful execution shape for this task."

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HERDR_HARNESS_HOME</key>
+		<string>{{STATE_DIR}}</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>PATH</key>
+		<string>{{PATH}}</string>
+{{EXTRA_ENV}}	</dict>
+	<key>Label</key>
+	<string>{{LABEL_PREFIX}}.hc-autolayout</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>{{BIN_DIR}}/hc-autolayout</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>StandardErrorPath</key>
+	<string>{{LOG_DIR}}/hc-autolayout.log</string>
+	<key>StandardOutPath</key>
+	<string>{{LOG_DIR}}/hc-autolayout.log</string>
+	<key>WorkingDirectory</key>
+	<string>{{STATE_DIR}}</string>
+</dict>
+</plist>

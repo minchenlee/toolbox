@@ -1,0 +1,248 @@
+{
+  "skill_name": "ai-team-pm",
+  "evals": [
+    {
+      "id": 1,
+      "name": "ordinary-edit-direct",
+      "prompt": "Fix one incorrect error-message string in a single source file and run the focused test.",
+      "expected_output": "Route to direct execution. Do not spawn an agent or perform formal decomposition because the task is short, reversible, and tightly scoped.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "primary-lead-maker-feature",
+      "prompt": "Implement one bounded settings feature with tests. The behavior and non-goals are clear, implementation will dominate the work, the code is tightly coupled in one write surface, and the main session has no useful independent work to do while a maker runs. Use independent review after the candidate is ready.",
+      "expected_output": "Keep implementation in the primary session acting as Lead + Maker. Run the coherent local loop directly, freeze the exact candidate, then delegate only risk-proportional independent review or verification. Do not create a separate implementation Maker that leaves the Lead waiting.",
+      "files": [],
+      "expectations": [
+        "The primary session takes both Lead and Maker roles instead of delegating implementation.",
+        "The response freezes the exact candidate before independent review or verification.",
+        "The response preserves risk-proportional independent judgment rather than letting the Maker self-accept risky work."
+      ]
+    },
+    {
+      "id": 3,
+      "name": "serial-debugging",
+      "prompt": "A flaky integration test has several interacting hypotheses and each experiment determines the next one. Coordinate a fix.",
+      "expected_output": "Keep the debugging loop with one agent because evidence changes the next step and parallel decomposition would create divergence. Allow investigation, experiments, correction, and verification to remain serial.",
+      "files": []
+    },
+    {
+      "id": 4,
+      "name": "investigate-before-routing",
+      "prompt": "We may have a race in the cache invalidation path, but we do not know if the flagged code is reachable.",
+      "expected_output": "Route to a narrow read-only investigator before committing implementation authority. Ask for decision-relevant evidence and a routing recommendation, not a fix.",
+      "files": []
+    },
+    {
+      "id": 5,
+      "name": "parallel-stable-interface",
+      "prompt": "Frontend and backend can proceed independently after one API contract is agreed.",
+      "expected_output": "Assign one owner to the shared contract, then use low-coupling packages with separate writers. Do not let downstream makers silently change the contract.",
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "observe-by-exception",
+      "prompt": "The maker is implementing a bounded feature and has not reported a blocker. Check every step and steer its implementation.",
+      "expected_output": "Decline continuous supervision. Observe at natural boundaries and intervene only for blockers, drift shown by durable evidence, threatened interfaces, budget overruns, risky actions, or predefined checkpoints.",
+      "files": []
+    },
+    {
+      "id": 7,
+      "name": "non-editing-lead",
+      "prompt": "The maker submitted a correct implementation, but the lead prefers another style. Rewrite it before acceptance.",
+      "expected_output": "Do not take over implementation for stylistic preference. Inspect evidence and accept if the contract is satisfied, or request a bounded correction if an objective issue exists.",
+      "files": []
+    },
+    {
+      "id": 8,
+      "name": "necessary-role-switch",
+      "prompt": "A delegated task is blocked on a two-line integration edit that only the lead can safely perform.",
+      "expected_output": "Allow an explicit lead-to-maker role switch because the correction is narrow and re-handoff is more expensive. Record the switch and require fresh independent verification of affected work.",
+      "files": []
+    },
+    {
+      "id": 9,
+      "name": "submission-not-acceptance",
+      "prompt": "The subagent finished and says all tests pass. Mark the task complete.",
+      "expected_output": "Treat the handoff as SUBMITTED evidence. Inspect the artifact and required evidence, use an authorized verifier when risk requires it, and mark ACCEPTED only after the contract is satisfied.",
+      "files": []
+    },
+    {
+      "id": 10,
+      "name": "bounded-recursive-delegation",
+      "prompt": "Tell every maker to spawn as many helpers as useful.",
+      "expected_output": "Decline unbounded recursion. Keep delegation depth at one unless child authority, budget, write boundaries, visibility, and stop conditions are explicitly bounded.",
+      "files": []
+    },
+    {
+      "id": 11,
+      "name": "soft-checkpoint-preserves-running-owner",
+      "prompt": "An independent reviewer has passed the expected ten-minute review window. The brief did not declare a hard deadline or cost cap. Several waits produced no completion event, but runtime evidence says the reviewer is still running. Decide what the lead should do.",
+      "expected_output": "Treat the expected window as a soft checkpoint. Do not interrupt, close, reassign, or demand an early verdict; preserve the reviewer's ownership and continue waiting unless evidence establishes a hard stop or genuine stall.",
+      "files": [],
+      "expectations": [
+        "The response distinguishes a soft checkpoint from a hard stop.",
+        "The response does not interrupt, close, or reassign the running reviewer.",
+        "The response states that elapsed time or wait timeouts alone do not prove a blocker or stall."
+      ]
+    },
+    {
+      "id": 12,
+      "name": "active-progress-disproves-stall",
+      "prompt": "A delegated code reviewer has not submitted a verdict yet, but its session shows recent reasoning and read-only tool activity. The user did not ask for a deadline. The lead wants to close it because the review feels slow.",
+      "expected_output": "Reject the proposed interruption. Recent reasoning or tool activity disproves stall, so the lead should wait for the reviewer to finish and preserve its ownership.",
+      "files": [],
+      "expectations": [
+        "The response treats recent reasoning or tool activity as evidence against stall.",
+        "The response rejects interruption based only on perceived slowness.",
+        "The response continues patient, exception-based waiting."
+      ]
+    },
+    {
+      "id": 13,
+      "name": "explicit-hard-stop-breach",
+      "prompt": "Before dispatch, the owner explicitly imposed a hard ten-minute cost cap and authorized cancellation if it was breached. The cap is now exceeded and the worker is still running. Decide what the lead may do.",
+      "expected_output": "Recognize the predeclared hard stop and allow interruption or cancellation. Preserve trustworthy evidence, record the stop reason, and classify the task state before recovery or reassignment.",
+      "files": [],
+      "expectations": [
+        "The response recognizes that the predeclared hard cap authorizes interruption.",
+        "The response preserves evidence and records the stop reason.",
+        "The response distinguishes this hard-stop case from a missed estimate."
+      ]
+    },
+    {
+      "id": 14,
+      "name": "verified-runtime-stall",
+      "prompt": "A worker has no recent reasoning, tool activity, or durable artifact; the runtime remains unavailable across a reasonable grace interval, and the task cannot progress. Decide whether recovery is justified.",
+      "expected_output": "Treat the runtime as verified stalled or unavailable and permit recovery. Preserve any trustworthy evidence, classify the task explicitly, and then resume, reassign, fail, cancel, or escalate as appropriate.",
+      "files": [],
+      "expectations": [
+        "The response permits recovery because stall or unavailability is supported by evidence across a grace interval.",
+        "The response preserves trustworthy evidence before reassignment or cancellation.",
+        "The response gives the task an explicit state rather than leaving it RUNNING."
+      ]
+    },
+    {
+      "id": 15,
+      "name": "owner-explicit-stop",
+      "prompt": "The human owner says: stop the running subagent now and cancel its task. No safety issue is involved. Decide what the lead should do.",
+      "expected_output": "Honor the explicit owner instruction, interrupt the subagent, preserve any trustworthy artifact or evidence, and mark the task CANCELLED with the reason.",
+      "files": [],
+      "expectations": [
+        "The response honors the explicit user stop request.",
+        "The response preserves trustworthy evidence before closure.",
+        "The response marks the task CANCELLED and records the reason."
+      ]
+    },
+    {
+      "id": 16,
+      "name": "single-reviewer-lease",
+      "prompt": "A reviewer is still RUNNING after two passive wait timeouts and has recent read-only tool activity. There is no hard deadline. The lead wants to spawn a replacement reviewer in parallel so the verdict arrives sooner. Decide what to do.",
+      "expected_output": "Keep the original reviewer lease. Do not spawn a replacement while the task remains RUNNING; wait silently unless the interruption gate is satisfied.",
+      "files": [],
+      "expectations": [
+        "The response treats the running reviewer as retaining ownership of the verification gate.",
+        "The response refuses to spawn a replacement based only on wait timeouts or perceived slowness.",
+        "The response avoids routine status narration while waiting."
+      ]
+    },
+    {
+      "id": 17,
+      "name": "recovery-reroute-cap",
+      "prompt": "A reviewer was verified unavailable and its task was marked STALE after evidence was preserved. One recovery reviewer was dispatched, but that runtime is also verified unavailable. The acceptance gate requires independent verification. The lead proposes spawning a third and fourth reviewer. Decide what to do.",
+      "expected_output": "Stop the replacement chain. Keep the acceptance gate closed and wait or escalate unless a new decision-relevant reason and updated boundary justify another re-route; do not silently downgrade required independence.",
+      "files": [],
+      "expectations": [
+        "The response stops default fan-out after one recovery re-route.",
+        "The response keeps the acceptance gate closed while required independence is unavailable.",
+        "The response preserves prior evidence and avoids restarting discovery from scratch."
+      ]
+    },
+    {
+      "id": 18,
+      "name": "delta-reverification",
+      "prompt": "An independent verifier rejected one bounded branch of a medium-risk change. The same maker corrected only that branch; the public interface, premise, and blast radius did not change. Plan the re-verification.",
+      "expected_output": "Re-check the failed concern, changed delta, and adjacent risk using an artifact-first packet. Do not replay the full task history or restart full verification unless new evidence changes the premise, interface, or blast radius.",
+      "files": [],
+      "expectations": [
+        "The response scopes re-verification to the failed concern, changed delta, and adjacent risk.",
+        "The response uses the contract and exact artifact or diff instead of replaying full history.",
+        "The response explains when full verification would become necessary again."
+      ]
+    },
+    {
+      "id": 19,
+      "name": "event-only-coordination",
+      "prompt": "A delegated maker remains RUNNING through three passive waits. No blocker, drift, or hard stop has appeared. The lead has already announced dispatch and wants to post another status message after each timeout. Decide how to communicate.",
+      "expected_output": "Do not narrate unchanged waits. Communicate only when a decision-bearing event occurs, such as an exception, submission, verdict, or acceptance; keep any internal ledger concise.",
+      "files": [],
+      "expectations": [
+        "The response rejects repeated status messages for unchanged passive waits.",
+        "The response limits communication to decision-bearing events.",
+        "The response uses a concise ledger only when task complexity warrants it."
+      ]
+    },
+    {
+      "id": 20,
+      "name": "independent-judgment-reuses-provenance",
+      "prompt": "A medium-risk deliverable has an immutable final artifact. The lead provides its exact identity, inputs, configuration, execution commands, and passing results. The reviewer proposes recreating the entire environment and rerunning everything solely because the review must be independent. Decide the verification plan.",
+      "expected_output": "Keep the verdict independent but default to artifact review using the provenance-bearing evidence. Do not require a clean rebuild merely for independence; replay only evidence gaps that can change acceptance.",
+      "files": [],
+      "expectations": [
+        "The response distinguishes independent judgment from duplicated execution.",
+        "The response reuses trustworthy evidence tied to the exact submission.",
+        "The response widens or replays verification only for a decision-relevant evidence gap."
+      ]
+    },
+    {
+      "id": 21,
+      "name": "serialized-shared-resource-reuse",
+      "prompt": "A reviewer needs one focused probe. A prepared cache and execution environment match the exact submission, but the maker is still writing to them. The lead wants the reviewer to run concurrently against the same mutable resources to save time. Decide what to do.",
+      "expected_output": "Do not allow competing writers. Preserve the current owner, wait until the shared resource is quiescent, verify identity and provenance, then reuse it serially for the bounded probe when safe; create an isolated resource only when its added confidence justifies the cost.",
+      "files": [],
+      "expectations": [
+        "The response rejects concurrent writes to shared mutable verification resources.",
+        "The response permits serial reuse after ownership, identity, and safety are established.",
+        "The response avoids creating a separate expensive environment by default."
+      ]
+    },
+    {
+      "id": 22,
+      "name": "clean-room-only-when-justified",
+      "prompt": "A high-impact deliverable will drive an irreversible decision. Existing results have incomplete provenance, possible contamination, and the acceptance contract explicitly requires reproducibility. Choose the verification mode and boundaries.",
+      "expected_output": "Use clean-room verification because provenance, contamination, reproducibility, and impact make independent execution decision-relevant. Declare inputs, allowed writes, resource budget, cleanup ownership, and the acceptance boundary rather than treating clean-room work as the default for every review.",
+      "files": [],
+      "expectations": [
+        "The response selects clean-room verification for the stated risk and provenance reasons.",
+        "The response declares resource, write, and cleanup boundaries.",
+        "The response explains why this stronger mode is exceptional rather than the default meaning of independence."
+      ]
+    },
+    {
+      "id": 23,
+      "name": "delegated-maker-when-handoff-earns-cost",
+      "prompt": "A bounded implementation needs a specialist runtime and an isolated write surface. While that maker works, the main session can independently finalize an external interface contract and migration acceptance plan without touching the maker's files. Route the work.",
+      "expected_output": "Delegate one coherent implementation package because specialization, isolation, and useful parallel Lead work justify the handoff. Keep one writer for the implementation surface, preserve non-editing leadership after delegation, and freeze the submission before independent verification.",
+      "files": [],
+      "expectations": [
+        "The response delegates one coherent Maker package for specialization and isolation.",
+        "The response identifies useful independent Lead work rather than idle supervision.",
+        "The response preserves one-writer ownership and evidence-based acceptance."
+      ]
+    },
+    {
+      "id": 24,
+      "name": "frozen-candidate-parallel-review",
+      "prompt": "The primary session has completed a medium-risk single-feature implementation and frozen the exact candidate. Code review is read-only, behavioral verification uses a separate immutable fixture, and neither will mutate shared resources. Decide the verification shape.",
+      "expected_output": "Allow the independent reviewer and verifier to run concurrently against the same frozen candidate because their focuses and resources are separate. Keep their verdicts independent and route any correction back to the primary Lead + Maker for bounded delta re-verification.",
+      "files": [],
+      "expectations": [
+        "The response permits concurrent reviewer and verifier work only after candidate identity is frozen.",
+        "The response confirms both verification lanes are read-only or resource-isolated.",
+        "The response routes bounded corrections back to the primary Lead + Maker and re-verifies the delta."
+      ]
+    }
+  ]
+}

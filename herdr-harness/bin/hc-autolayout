@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""hc-autolayout: place unplaced live hc agents into the Herdr app layout.
+
+Usage:
+  hc-autolayout [--dry-run]
+
+One sweep:
+  - If the hc core socket does not answer, exit 0 without calling hc.
+  - For each live terminal with a name, a `role` or `parent` label, no `herdr.space`
+    label, and age >= 90 s: invoke `hc-layout <address>` with HC_TERMINAL_ID unset.
+
+State and log live under $HERDR_HARNESS_HOME/coord/hc-autolayout/.
+Env overrides (for testing): HERDR_HARNESS_HOME, HC_AUTOLAYOUT_NOW.
+"""
+import datetime
+import fcntl
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import harness_home  # noqa: E402
+import hc_rpc as hm  # noqa: E402
+
+ROOT = harness_home()
+DIR = ROOT / "coord" / "hc-autolayout"
+MIN_AGE = 90
+RETRY = 600
+
+
+def now():
+    return float(os.environ.get("HC_AUTOLAYOUT_NOW") or time.time())
+
+
+def read_state():
+    try:
+        st = json.loads((DIR / "state.json").read_text(encoding="utf-8"))
+        if isinstance(st, dict) and isinstance(st.get("placed"), list) and isinstance(st.get("failed"), dict):
+            return st
+    except (OSError, ValueError):
+        pass
+    return {"placed": [], "failed": {}}
+
+
+def write_state(st):
+    DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DIR / "state.json.tmp"
+    tmp.write_text(json.dumps(st) + "\n", encoding="utf-8")
+    os.replace(tmp, DIR / "state.json")
+
+
+def _hc_layout_bin():
+    sibling = pathlib.Path(__file__).resolve().with_name("hc-layout")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return shutil.which("hc-layout") or "hc-layout"
+
+
+def sweep(dry):
+    if not hm.hc_core_up():
+        return 0
+    rc, ls = hm.hc_json("ls")
+    terms = (ls or {}).get("terminals") if isinstance(ls, dict) else ls
+    if rc != 0 or not isinstance(terms, list):
+        return 0
+    live = [t["address"] for t in terms if isinstance(t, dict) and t.get("state") == "live" and t.get("address")]
+    st = read_state()
+    placed = [a for a in st["placed"] if a in live]
+    failed = {a: at for a, at in st["failed"].items() if a in live}
+    t_now, rows = now(), []
+    env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+    layout_bin = _hc_layout_bin()
+    for addr in live:
+        if addr in placed:
+            continue
+        rc, t = hm.hc_json("get", addr)
+        if rc != 0 or not isinstance(t, dict) or t.get("state") != "live":
+            continue
+        labels = t.get("labels") or {}
+        if labels.get("herdr.space"):
+            placed.append(addr)
+            continue
+        name = t.get("name")
+        if not name or not (labels.get("role") or labels.get("parent")):
+            continue
+        created = t.get("created_ms")
+        if not isinstance(created, (int, float)) or t_now - created / 1000 < MIN_AGE:
+            continue
+        if addr in failed and t_now - failed[addr] < RETRY:
+            continue
+        try:
+            p = subprocess.run(
+                [layout_bin, addr] + (["--dry-run"] if dry else []),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+                stdin=subprocess.DEVNULL,
+            )
+            ok, out = p.returncode == 0, (p.stdout + p.stderr).strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            ok, out = False, f"hc-layout did not run: {e}"
+        last_line = out.splitlines()[-1] if out else ""
+        print(f"{'ok  ' if ok else 'FAIL'} {name} ({addr}) parent={labels.get('parent')}: {last_line}")
+        if dry:
+            continue
+        rows.append(
+            {
+                "at": datetime.datetime.fromtimestamp(t_now).astimezone().isoformat(timespec="seconds"),
+                "address": addr,
+                "name": name,
+                "parent": labels.get("parent"),
+                "ok": ok,
+                "out": out[-600:],
+            }
+        )
+        if ok:
+            placed.append(addr)
+            failed.pop(addr, None)
+        else:
+            failed[addr] = t_now
+    if dry:
+        return 0
+    if rows:
+        DIR.mkdir(parents=True, exist_ok=True)
+        with (DIR / "log.jsonl").open("a", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    if {"placed": placed, "failed": failed} != st:
+        write_state({"placed": placed, "failed": failed})
+    return 0
+
+
+def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if [a for a in argv if a != "--dry-run"]:
+        print("hc-autolayout: unknown argument (see --help)", file=sys.stderr)
+        return 2
+    dry = "--dry-run" in argv
+    if dry:
+        return sweep(True)
+    DIR.mkdir(parents=True, exist_ok=True)
+    with (DIR / "lock").open("w") as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0
+        return sweep(False)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

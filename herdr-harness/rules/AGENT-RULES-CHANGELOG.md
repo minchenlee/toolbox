@@ -1,0 +1,47 @@
+# Agent Rules Changelog
+
+Format: `- v<N> (YYYY-MM-DD): <summary>` lines are parsed by `hooks/rules-changes.py` to notify agents of unseen rule updates.
+
+- v1 (2026-06-01): Initial multi-agent workflow rules (Rules 1-6: no AskUserQuestion, ticket tracking, failing tests first, model aliases discouraged).
+- v2 (2026-06-05): Added Rule 7 automated Codex review cap (max 3 rounds, stop at 0 P1s).
+- v3 (2026-06-09): Enforced `codex exec < /dev/null` stdin closure to prevent background review hangs.
+- v4 (2026-06-12): Clarified Rule 3 verification before claiming service, build, or deploy state.
+- v5 (2026-06-16): Added Rule 8 objective `--done-check` command support on tickets.
+- v6 (2026-06-20): Standardized `herdr-send` messaging and banned raw `hc send` / `hc keys` injection (Rule 2).
+- v7 (2026-06-24): Added `herdr-receipt.py` duplicate-delivery suppression and receipt logging.
+- v8 (2026-06-28): Introduced Rule 9 long-lived worker conventions under `hc` and `roles` registry.
+- v9 (2026-07-02): Added temporary scratch size ceiling (<2 GiB) and full model ID enforcement (Rule 5).
+- v10 (2026-07-06): Introduced `slotq` pool serialization (`build`, `default`, `light`) in Rule 11.
+- v11 (2026-07-10): Added Rule 13 non-intrusive GUI testing guidelines (§D offscreen capture).
+- v12 (2026-07-15): Formalized `ticket ask` structured options/recommendation gate (Rule 14, §C).
+- v13 (2026-07-20): Added Rule 15 pre-authorized low-risk actions (15.1-15.4) and explicit Hard Stops.
+- v14 (2026-07-24): Expanded Rule 15 with internal draft allowance (15.6) and worker main-push/tag guardrails.
+- v15 (2026-07-29): Added Rule 16 immediate backlog ticketing for out-of-scope discoveries.
+- v16 (2026-08-03): Updated Rule 2 to route `--from-user` through lead orchestrator only and honor unheadered pane input.
+- v17 (2026-08-08): Added Rule 19 light/dark visual verification with realistic fixtures.
+- v18 (2026-08-14): Introduced `ctx-handoff.py` and Rule 20 handoffs, forbidding mid-task `/clear`.
+- v19 (2026-08-19): Added Rule 21 effort, wait-time, and user-review-time estimates on briefs.
+- v20 (2026-08-25): Added orchestrator 3 spawn gates and `<domain>-<work>-<func>` naming (§9).
+- v21 (2026-08-30): Added Rule 3 structured review handoffs (`--brief-bg`, `--brief-look`, `--brief-file`, `--verified`).
+- v22 (2026-09-04): Updated `herdr-send --strict` exit code contract (`3` queued, `2` outbox only, `1` usage error).
+- v23 (2026-09-10): Added `herdr-watch` 10-minute deduplication and active user-turn suppression (§A).
+- v24 (2026-09-15): Introduced `dorm` dormancy park/wake workflow and Rule 22 resume handoffs.
+- v25 (2026-09-20): Added 6-step orchestrator project pause checklist (§22).
+- v26 (2026-09-26): Added Rule 15.9 bounded conditions (a)-(d) for local non-root CLI tool installs.
+- v27 (2026-10-01): Added `AGENT-RULES-ORCH.md` worktree removal preconditions (a)-(e) under §15.
+- v28 (2026-10-07): Added `--default` and `--expires` support to `ticket ask` and daily lead expiry triage (§14).
+- v29 (2026-10-12): Added `hc-layout` ordered placement and `hc-autolayout` background reconciliation (§9).
+- v30 (2026-10-18): Added Codex transient capacity recovery and single `hc-move` notice behavior in `herdr-watch` (§A).
+- v31 (2026-10-23): Added Rule 23 `roadmap-mode` contracts (`contracts/<id>.md`) and `⏸ <ticket-id>` block markers.
+- v32 (2026-10-28): Added `ticket-plan lint` validation and `roles put --roadmap` binding (§23).
+- v33 (2026-11-02): Added 5-minute idle milestone nudge throttling (max 2x, then notify parent) in `herdr-watch` (§A).
+- v34 (2026-11-06): Clarified Rule 7: architecture documents are reviewed by lead/user rather than Codex.
+- v35 (2026-11-10): Added Rule 24 stripping `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION` / `CLAUDE_PID` before GUI/IDE launches (§17).
+- v36 (2026-11-14): Added Rule 24 / §18 paid API daily caps, HTTP 402/429 circuit breakers, and input deduplication.
+- v37 (2026-11-18): Added Rule 25 clean HTML summary formatting without colored `border-left` strips.
+- v38 (2026-11-22): Allowed UI-batched decisions in Rule 2 while strictly preserving Hard Stops (§15).
+- v39 (2026-11-26): Added daily lead `review` triage expectation (§3) and `retire-list` same-day worker cleanup (§9).
+- v40 (2026-11-30): Added §11 targeted cleanup notices and §19 scheduled automation health checks.
+- v41 (2026-12-03): Added §E historical execution percentiles for realistic pacing estimates.
+- v42 (2026-12-07): Generalized paths and binaries via `config.json` and `$HERDR_HARNESS_HOME` for standalone setup.
+- v43 (2026-12-11): Finalized public open-source rule set (English documentation, schema `herdr-harness-board/v1`, retirement reference).

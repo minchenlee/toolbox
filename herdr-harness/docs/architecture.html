@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>herdr-harness Architecture</title>
+<meta name="description" content="Architecture walkthrough of herdr-harness: multi-agent terminal orchestration with file-backed coordination state, guard hooks, dormancy handoffs, and structured decision queues.">
+<style>
+:root{--bg:#f2f2f3;--glass:rgba(255,255,255,.62);--edge:inset 0 0 0 1px rgba(255,255,255,.7),0 0 0 1px rgba(0,0,0,.06);--lift:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.04);--line:rgba(0,0,0,.08);--label:#0a0a0a;--label-2:rgba(0,0,0,.62);--ink:#0a0a0a;--ink-text:#fff;--accent:#d97706;--code:rgba(0,0,0,.05);--font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#09090b;--glass:rgba(255,255,255,.06);--edge:inset 0 1px 0 rgba(255,255,255,.08),0 0 0 1px rgba(255,255,255,.09);--lift:0 8px 24px rgba(0,0,0,.4);--line:rgba(255,255,255,.1);--label:#f4f4f5;--label-2:rgba(244,244,245,.65);--ink:#f4f4f5;--ink-text:#09090b;--accent:#f59e0b;--code:rgba(255,255,255,.08);color-scheme:dark}}
+*{box-sizing:border-box;min-width:0}
+html{background:var(--bg);scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--label);font:16.5px/1.6 var(--font);-webkit-font-smoothing:antialiased;overflow-x:clip}
+main{max-width:1080px;margin:0 auto;padding:clamp(24px,4vw,56px) max(4vw,16px) 64px}
+h1{margin:0;font:700 clamp(28px,5vw,42px)/1.12 var(--font);letter-spacing:-.02em;text-wrap:balance}
+h2{margin:48px 0 8px;font:600 24px/1.3 var(--font);letter-spacing:-.01em}
+h3{margin:0 0 8px;font:600 17px/1.35 var(--font)}
+p{margin:0 0 10px}.lede{color:var(--label-2);font-size:18px;max-width:70ch;margin-top:12px}
+.muted{color:var(--label-2)}.fine{color:var(--label-2);font-size:14px}
+code{font:13.5px var(--mono);background:var(--code);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+.card{background:var(--glass);box-shadow:var(--edge),var(--lift);border-radius:18px;padding:20px 22px;-webkit-backdrop-filter:blur(18px) saturate(160%);backdrop-filter:blur(18px) saturate(160%)}
+.stats{display:flex;flex-wrap:wrap;gap:14px 36px;margin:28px 0 0;padding:0}
+.stat{display:grid;gap:4px}.stat dt{font-size:13px;color:var(--label-2)}.stat dd{margin:0;font:300 clamp(26px,4vw,36px)/1 var(--font);font-variant-numeric:tabular-nums}
+.nav{display:flex;gap:8px;overflow-x:auto;padding:16px 0 4px;margin-top:20px;border-top:1.5px solid var(--ink)}
+.nav a{flex:none;font-size:14px;padding:7px 14px;border-radius:99px;box-shadow:inset 0 0 0 1px var(--line);color:var(--label-2);text-decoration:none}
+.nav a:hover{color:var(--label)}
+figure{margin:20px 0 0}figcaption{margin-top:10px;font-size:14px;color:var(--label-2)}
+.diagram svg{display:block;width:100%;height:auto;color:var(--label)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0}
+.chip{min-height:38px;padding:0 16px;border-radius:99px;border:0;background:var(--code);box-shadow:inset 0 0 0 1px var(--line);color:var(--label-2);font:14.5px var(--font);cursor:pointer}
+.chip[aria-pressed=true]{background:var(--ink);color:var(--ink-text);box-shadow:none}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th{text-align:left;font-weight:600;font-size:13px;color:var(--label-2);padding:8px 10px;border-bottom:1px solid var(--line)}
+td{padding:10px;border-top:1px solid var(--line);vertical-align:top}
+td:first-child{white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px;margin-top:16px}
+ol.steps{margin:0;padding-left:1.3em}ol.steps li{margin:4px 0}
+.tag{display:inline-block;font-size:12px;line-height:1;padding:4px 7px;border-radius:6px;box-shadow:inset 0 0 0 1px var(--line);color:var(--label-2);margin-left:6px;vertical-align:2px}
+.tag.warn{background:var(--accent);color:#111;box-shadow:none}
+@media(max-width:600px){body{font-size:16px}table{font-size:14px}td:first-child{white-space:normal}.stack thead{display:none}.stack tr{display:grid;padding-block:8px;border-top:1px solid var(--line)}.stack td{border:0;padding:3px 0}.card{padding:16px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>herdr-harness: File-Backed Multi-Agent Coordination</h1>
+  <p class="lede">A lead orchestrator spawns worker panes with <code>hc run</code>, dispatches scoped work over <code>herdr-send</code>, and tracks evidence via <code>ticket</code>. All coordination state lives as plain files under <code>$HERDR_HARNESS_HOME</code>. Retired on 2026-12-11 in favor of single-coordinator sessions; preserved here with offline installer and test suite.</p>
+  <dl class="stats">
+    <div class="stat"><dt>CLIs</dt><dd>11</dd></div>
+    <div class="stat"><dt>Hooks</dt><dd>5</dd></div>
+    <div class="stat"><dt>Skills</dt><dd>3</dd></div>
+    <div class="stat"><dt>Launchd templates</dt><dd>2</dd></div>
+    <div class="stat"><dt>Rules version</dt><dd>v43</dd></div>
+  </dl>
+  <nav class="nav" aria-label="Sections">
+    <a href="#flow">Architecture</a><a href="#parts">Components</a><a href="#paths">Core Flows</a><a href="#rex">Multiplexer Mapping</a><a href="#install">Quick Install</a>
+  </nav>
+
+  <h2 id="flow">Overall Flow</h2>
+  <figure class="card diagram">
+    <svg viewBox="0 0 960 420" role="img" aria-label="User delegates to lead orchestrator, which starts workers via hc run and sends tasks via herdr-send; workers log state to HERDR_HARNESS_HOME while launchd watchers and hooks monitor safety and delivery.">
+      <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+      <g fill="none" stroke="currentColor" stroke-width="1.4">
+        <rect x="20" y="38" width="160" height="64" rx="14"/>
+        <rect x="290" y="38" width="200" height="64" rx="14" stroke-width="2.2"/>
+        <rect x="610" y="38" width="220" height="64" rx="14"/>
+        <rect x="290" y="246" width="540" height="76" rx="14" stroke-dasharray="5 4"/>
+        <rect x="20" y="246" width="210" height="76" rx="14"/>
+        <rect x="610" y="156" width="220" height="54" rx="14" opacity=".6"/>
+        <path d="M180 70H286" marker-end="url(#a)"/>
+        <path d="M490 60H606" marker-end="url(#a)"/>
+        <path d="M606 86H494" marker-end="url(#a)"/>
+        <path d="M720 102V152" marker-end="url(#a)" opacity=".6"/>
+        <path d="M720 210V242" marker-end="url(#a)"/>
+        <path d="M390 102V242" marker-end="url(#a)"/>
+        <path d="M230 284H286" marker-end="url(#a)"/>
+        <path d="M125 246V106" marker-end="url(#a)" stroke-dasharray="3 3"/>
+      </g>
+      <g fill="currentColor" font-family="-apple-system,Segoe UI,sans-serif" text-anchor="middle">
+        <text x="100" y="68" font-size="15" font-weight="600">User</text><text x="100" y="88" font-size="12" opacity=".65">Terminal / Herdr UI</text>
+        <text x="390" y="68" font-size="15" font-weight="600">Lead Orchestrator</text><text x="390" y="88" font-size="12" opacity=".65">e.g. main-orch</text>
+        <text x="720" y="68" font-size="15" font-weight="600">Worker Panes</text><text x="720" y="88" font-size="12" opacity=".65">hc run (Claude / Codex)</text>
+        <text x="550" y="52" font-size="12">hc run + herdr-send</text>
+        <text x="550" y="106" font-size="12">herdr-send report</text>
+        <text x="235" y="60" font-size="12">tasks &amp; answers</text>
+        <text x="720" y="180" font-size="13" opacity=".75">slotq &amp; codex exec</text><text x="720" y="198" font-size="12" opacity=".6">pooled builds · max 3 review rounds</text>
+        <text x="560" y="276" font-size="15" font-weight="600">$HERDR_HARNESS_HOME/</text>
+        <text x="560" y="298" font-size="12" opacity=".7">roles.json · tasks/ · messages/ · handoffs/ · dorm.json · contracts/</text>
+        <text x="742" y="232" font-size="12" text-anchor="start">ticket put</text>
+        <text x="378" y="176" font-size="12" text-anchor="end">roles put</text>
+        <text x="125" y="276" font-size="15" font-weight="600">herdr-watch</text><text x="125" y="298" font-size="12" opacity=".7">launchd daemon</text>
+        <text x="258" y="276" font-size="12">read</text>
+        <text x="135" y="176" font-size="12" text-anchor="start">stall / modal / roadmap nudge</text>
+      </g>
+      <g fill="currentColor" font-family="-apple-system,Segoe UI,sans-serif" font-size="12">
+        <text x="20" y="366" font-weight="600">Session hooks running in each pane</text>
+        <text x="20" y="390" opacity=".75">agent-guard.py (hard stops) · herdr-receipt.py (acks &amp; dedup) · rules-check-hook.py (rule diffs) · ctx-handoff.py (compaction handoff)</text>
+      </g>
+    </svg>
+    <figcaption>Lead orchestrators spawn and assign workers, workers update plain files under <code>$HERDR_HARNESS_HOME</code>, and <code>herdr-watch</code> + session hooks handle stalls, delivery receipts, guardrails, and compaction recovery.</figcaption>
+  </figure>
+
+  <h2 id="parts">Packaged Components</h2>
+  <p class="muted">Included in <code>toolbox/herdr-harness/</code>. External <code>hc</code> (<code>herdr-core</code>) and <code>herdr</code> binaries are required for live execution.</p>
+  <div class="chips" role="group" aria-label="Component category" id="chips"></div>
+  <div class="card"><table class="stack"><thead><tr><th>Name</th><th>Responsibility</th></tr></thead><tbody id="parts-body"></tbody></table></div>
+
+  <h2 id="paths">4 Primary Workflows</h2>
+  <div class="grid">
+    <div class="card"><h3>Spawn -> Dispatch -> Report</h3><ol class="steps">
+      <li>Check collisions with <code>hc ls --json</code> and <code>dorm ls</code>.</li>
+      <li>Launch via <code>hc run --bg --name N … -- claude -n N</code> and register owner via <code>roles put</code>.</li>
+      <li>Send brief via <code>herdr-send --from lead --to N "…"</code>; target hook writes read receipt.</li>
+      <li>Submit via <code>ticket put --status review</code> (runs <code>--done-check</code>); lead closes with <code>--verified</code>.</li></ol></div>
+    <div class="card"><h3>Structured User Decisions</h3><ol class="steps">
+      <li>Workers open decisions with <code>ticket ask</code> (context, options, rec, cost, optional TTL default).</li>
+      <li>Lead triages daily via <code>ticket decisions</code> and applies expired defaults via <code>ticket answer</code>.</li>
+      <li>Hard Stops (push <code>main</code>, releases, billing, credentials, deletes) require direct session confirmation.</li></ol></div>
+    <div class="card"><h3>Dormancy (dorm)</h3><ol class="steps">
+      <li>Agent writes 4-section state into <code>handoffs/&lt;name&gt;.resume.md</code>.</li>
+      <li><code>dorm park</code> saves argv + session ID and stops the pane cleanly.</li>
+      <li><code>dorm wake</code> restarts via <code>claude --resume</code> and directs reading <code>resume.md</code> first.</li></ol></div>
+    <div class="card"><h3>Resource &amp; Roadmap Gates</h3><ol class="steps">
+      <li>Heavy builds run via <code>slotq run --pool build|default|light</code> to prevent workstation overload.</li>
+      <li><code>ticket-plan lint</code> validates <code>contracts/&lt;id&gt;.md</code> milestones and <code>⏸</code> block tags.</li>
+      <li><code>ctx-handoff.py</code> captures compaction state automatically; never run mid-task <code>/clear</code>.</li></ol></div>
+  </div>
+
+  <h2 id="rex">Mapping to Modern Multiplexers (Rex)</h2>
+  <p class="muted">Rex uses <code>session</code> (workspace), <code>window</code> (tab), and <code>block</code> (pane, identified by <code>$REX_BLOCK</code>).</p>
+  <div class="card"><table class="stack"><thead><tr><th>herdr / hc</th><th>Rex Equivalent</th></tr></thead><tbody id="rex-body"></tbody></table></div>
+  <p class="fine" style="margin-top:12px"><span class="tag warn">Not built into multiplexers</span> Signed <code>herdr-send</code> headers and receipts (raw <code>send</code> simulates typing), <code>dorm</code> registry, <code>roles.json</code>, <code>ticket</code>, and <code>herdr-watch</code>.</p>
+
+  <h2 id="install">Quick Install &amp; Offline Verification</h2>
+  <div class="card"><ol class="steps">
+    <li>Copy <code>config.example.json</code> to <code>$HERDR_HARNESS_HOME/config.json</code> (default <code>~/.local/state/herdr-harness/config.json</code>, initialized automatically by <code>./install.sh</code>) if customizing defaults or binary paths.</li>
+    <li>Preview paths with <code>./install.sh --dry-run</code>, then install CLIs, hooks, rules, and skills with <code>./install.sh</code>.</li>
+    <li>Optional: pass <code>--with-launchd</code> on macOS to render <code>herdr-watch</code> and <code>hc-autolayout</code> plists.</li>
+    <li>Run <code>./verify.sh</code> to run syntax, JSON/XML validation, sanitization checks, and offline unit tests.</li>
+  </ol></div>
+</main>
+<script>
+{
+const parts={
+ bin:[['herdr-send','Deliver messages with [msg id] headers, queue handling, and outbox fallback'],['herdr-watch','Daemon notifying leads on stalls/dialogs, API pauses, and roadmap nudges'],['dorm','Park idle panes with resume.md and restore later via claude --resume'],['hc-layout / hc-autolayout','Attach hc terminals into structured Herdr spaces and tabs'],['hc-move','Migrate legacy herdr Claude panes into hc terminals'],['roles','Manage agent roles, parent links, and roadmap assignments (roles.json)'],['ticket / ticket-plan','Append-only task/decision ledger (tasks.jsonl) and contract linter'],['intake','Log user decision intake events (intake.jsonl)'],['retire-list','List worker panes whose associated tickets are all closed']],
+ hooks:[['agent-guard.py','PreToolUse: block AskUserQuestion, unclosed codex stdin, model aliases, worker Hard Stops'],['herdr-receipt.py','UserPromptSubmit: log message read receipts and suppress duplicate delivery'],['rules-check-hook.py','SessionStart: log compaction events and surface unseen rule changelog entries'],['rules-changes.py','Helper comparing AGENT-RULES.md version against rules-seen/<agent>.txt'],['ctx-handoff.py','Save 6-section handoff on PreCompact and inject fresh handoffs on SessionStart']],
+ skills:[['herdr','Control workspaces, tabs, panes, and remote sessions cleanly with herdr CLI'],['roadmap-mode','Contract-driven milestone execution with Done checks and Hard Stop pauses'],['ai-team-pm','Lead routing and verification discipline for ephemeral subagents']],
+ rules:[['AGENT-RULES.md','Core operating rules for all agents (version: 43)'],['AGENT-RULES-ORCH.md','Orchestrator spawn gates, naming, merges, worktree checks, pause checklists'],['AGENT-RULES-APPENDIX.md','Clean GUI env, paid API circuit breakers, watch/slotq/ask reference details'],['AGENT-RULES-CHANGELOG.md','Structured v1-v43 rule change history parsed by rules-changes.py'],['INBOX-PROTOCOL.md','Markdown async inbox convention paired with herdr-send'],['AGENTS-snippet.md / brief-template.md','Ready-to-paste workspace snippet and review report template']]
+};
+const names={bin:'CLIs (11)',hooks:'Hooks (5)',skills:'Skills (3)',rules:'Rules (7)'};
+const esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const chips=document.getElementById('chips'),body=document.getElementById('parts-body');
+function show(k){
+  for(const b of chips.children)b.setAttribute('aria-pressed',b.dataset.k===k);
+  body.innerHTML=parts[k].map(([n,d])=>`<tr><td><code>${esc(n)}</code></td><td>${esc(d)}</td></tr>`).join('');
+}
+chips.innerHTML=Object.keys(parts).map(k=>`<button class="chip" data-k="${k}" aria-pressed="false">${names[k]}</button>`).join('');
+chips.addEventListener('click',e=>{const b=e.target.closest('.chip');if(b)show(b.dataset.k)});
+show('bin');
+const rex=[['hc run --bg --name N --cwd DIR -- claude','rex run -c DIR --label N --focus=false --json -- claude'],['Herdr space creation','rex new NAME -c DIR --json'],['hc-layout','rex split -b BLOCK --split=right -- COMMAND'],['hc ls --json','rex ls / window ls / block ls --json'],['hc read','rex capture -b BLOCK --trim'],['hc send "text"','rex send -b BLOCK "text" && rex send-key -b BLOCK enter'],['hc kill','rex block close BLOCK'],['hc events','rex events -s "$REX_BLOCK" --json'],['HC_TERMINAL_ID','$REX_BLOCK / rex whoami --json']];
+document.getElementById('rex-body').innerHTML=rex.map(([a,b])=>`<tr><td><code>${esc(a)}</code></td><td><code>${esc(b)}</code></td></tr>`).join('');
+}
+</script>
+</body>
+</html>

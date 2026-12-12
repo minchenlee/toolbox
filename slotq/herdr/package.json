@@ -1,0 +1,9 @@
+{
+  "name": "slotq-herdr",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "node sync.mjs",
+    "test": "node sync.mjs --check && node --import ./test/stub/register.mjs --test test/*.test.mjs"
+  }
+}

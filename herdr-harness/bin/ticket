@@ -1,0 +1,3330 @@
+#!/usr/bin/env python3
+"""ticket: one append-only coordination task store for herdr orchestrators.
+
+Store:  $TICKET_HOME/tasks/tasks.jsonl (default $HERDR_HARNESS_HOME or $XDG_STATE_HOME/herdr-harness).
+        One JSON event per line. Current state = fold of events by id. Never rewritten.
+Views:  tasks/board.next.json (herdr-harness-board/v1) and tasks/needs-user.md, rebuilt on every write.
+
+Usage:
+  ticket put <id> [--title T] [--status S] [--note N] [--evidence E]... [--depends a,b]
+                  [--owner O] [--project P] [--handoff /abs/path] [--by NAME] [--approved-by NAME]
+                  [--lead NAME] [--verified "<one sentence: check run + output>"] [--contract ID]
+                  [--brief-bg "<background>" --brief-look "<what to inspect>" --brief-file path:/abs/file ...]
+                  --status review needs all three (1 or more --brief-file; each file exists), written in plain
+                  words for the user. Stored as brief = {bg, look, files[]}; each review put replaces it whole.
+                  Refused without --status review.
+                  [--done-check "<shell command>" [--done-check-cwd /abs/dir]]
+                  The ticket's cheap completion check (AGENT-RULES rule 8), stored as doneCheck = {cmd, cwd, by, at}.
+                  "" clears it. A ticket that has one: `put --status review` runs it first (bash -c, stdin
+                  /dev/null, 300 s unless TICKET_DONE_CHECK_TIMEOUT) and is refused when it does not exit 0; the
+                  result is stored as doneCheckRun = {rc, secs, at, by, cmd, tail}. A ticket with none: unchanged.
+  ticket donecheck <id>                             run the ticket's completion check again and print its output
+                  (for the lead before `--status done --verified`). Exit = the check's exit code. Writes nothing.
+  ticket ask <id> "<question>" --context "<2-5 sentence background>" --why "<why decide now; what stays blocked>"
+                  --options "A=action -> consequence; B=action -> consequence" --rec A --rec-why "<reason>"
+                  [--terms "term=plain explanation; ..."] [--link PATH|URL]... [--urgent] [--by NAME]
+                  [--default <option key>] [--expires <N>d]    (expires defaults to 14d)
+                  Refused when a required field is missing or an option lacks a consequence (`->`).
+                  Expiry runs nothing: `ticket decisions` lists expired asks first, with their default.
+  ticket answer <id> "<the user's words>" [--choice X] [--ask <askId>]   lead orchestrator only; notifies the owner
+                  --ask: the question's id (askId in `ticket show`). Another id (an old question) or an answer
+                  already recorded is refused. Without --ask: works with a warning, unless tasks/ask-id.json
+                  says {"required": true}.
+  ticket veto <id> "<reason>" [--ask <askId>]     lead orchestrator only: the user overrules the default; the
+                  ticket waits for the user (status waiting_user, default removed); notifies the owner
+                  (an owner in dorm.json is woken first with `dorm wake <owner>`).
+  ticket migrate-ask-ids [--dry-run] [--require]  give an askId to each open question that has none (appends
+                  migrate lines, never changes old ones; run twice = once). --require then turns on --ask.
+  ticket answered <id> [--note N] [--by NAME]           the owner clears it (no user quote)
+  ticket health <project> <ok|attention|blocked|retired> "<summary>" [--by NAME]
+  ticket project <id> [--name] [--repo] [--repo-path] [--github owner/repo] [--orchestrator] [--workspace]
+  ticket ls [--mine] [--project P] [--status S] [--needs-user] [--archived] [--json]
+                  archived tickets are left out; --archived lists only them
+  ticket archive <id> [--reason R] [--force]       the lead or lead orchestrator: status archived, old status kept
+                  (a done ticket is refused; a ticket waiting on the user needs --force, which clears the question)
+  ticket archive --project <p> [--force]           lead orchestrator only: every ticket of p (done ones skipped)
+  ticket unarchive <id> "<reason>"                 the lead or lead orchestrator: back to the status it had
+  ticket show <id> [--json]
+  ticket check [<id>...] [--offline] [--json]      report only; exit 1 if a problem is found
+  ticket render
+  ticket import [--board PATH] [--inbox DIR]       one-time seed; refused if the store is not empty
+  ticket sync-inbox [--inbox DIR] [--dry-run]      append inbox rows that changed since the last sync
+  ticket decisions [--since-last] [--slot morning|afternoon|evening]   decision pack: decisions/<date>-<slot>.md/.html
+  ticket daily [--date YYYY-MM-DD] [--offline]     delivery list: daily/<date>.html and daily/index.html
+  ticket mode [live|shadow]                        show, or (lead orchestrator) set, who writes board.json
+
+Output: put/ask/answer/answered/health/project print `ok <id> <status>`; add --json for the whole record. ls prints
+at most 30 rows (--all for more); ls --json is always the full list. Error lines are cut to 300 characters (start +
+end kept), a whole error to 1,500. decisions: staleReview is the first 10 rows, staleReviewCount the total.
+Evidence: sha:<hex7-40> | pr:owner/repo#N | run:<id> | path:/abs/file | url:https://... | none:<reason>
+  done checks every piece of evidence: path: exists, not empty, under your home; sha: in a local repo;
+  pr:/run: with gh (run must be success). When gh cannot answer, it is kept in evidenceUnverified and listed
+  by `ticket check`. none: alone needs --approved-by <who decided; not the owner, not you>. Env:
+  TICKET_EVIDENCE_OFFLINE=1 (no gh), TICKET_EVIDENCE_STRICT=0 (lightweight checks; everything unverified).
+by: --by, else $TICKET_BY, else the herdr agent name of this pane.
+Lead closes: a ticket has a lead when its `lead` field is set (--lead), else when roles.json gives the owner a
+  parent (a lead equal to the owner is no lead). On such a ticket the owner cannot set done: it sets review, and the
+  lead closes. Only the lead or lead orchestrator may set done, and they must give
+  --verified "<one sentence: check run + output>" (stored as `verified` {text, by, at, via} in the done event).
+  Tickets already done, and tickets without a lead, work as before. answer/answered restoring an earlier done
+  are not gated. Only the current lead or lead orchestrator may set, change or clear `lead` (on a ticket without a
+  lead its owner may add one, not itself); nobody else sets themselves as lead. A reassigned ticket keeps its lead,
+  written on the ticket; --lead "" counts as a change. Only a closer may hand a ticket to its lead (the field is then
+  cleared). An explicit lead equal to the owner means the owner's parent, else the lead orchestrator.
+  Who (positive proof of the nearest layer only): for done / --lead / --owner, ticket walks up from itself; every
+  process up to the first terminal host (herdr-core / hc, by full executable path) must be a known program
+  (shell, python, claude, codex, agy, node), or nothing is proved. The process under the host is the terminal
+  process; ticket reads every terminal of every live hc session (probes share one deadline; at most 5 s and 200 hc
+  calls) for a live record with exactly that pid, started within 5 s of the record; a second ps must show the same
+  terminal process. A record for an outer terminal never counts. The name must have exactly one live terminal across
+  the sessions read, and must not be parked in dorm.json nor retired/closed in roles.json. Run ticket directly
+  (wrapper commands like time/make/uv/npx are unknown layers). Found: that name wins over --by/TICKET_BY for every
+  check and for the event's by (via "hc"). Not found: a gated close, lead change, or hand-over to the lead is
+  refused. No claim counts, `--by user` included (`! ticket ...` in an agent's pane records as that agent).
+  `sync-inbox` never sets done (a row saying done is skipped with a warning; a new ticket becomes review), and
+  never changes the owner of a ticket that has a lead. A line that is not valid JSON/UTF-8 is skipped.
+  Not covered: a program that edits tasks.jsonl or roles.json directly.
+answer / mode <x>: only a proved identity counts: an hc terminal whose process is an ancestor of ticket.
+  --by / TICKET_BY count there only with TICKET_TEST_TRUST_BY=1 on a test store: $TICKET_HOME/$HERDR_HARNESS_HOME
+  inside an OS temp root and not the real store by file identity. Elsewhere hc and herdr resolve via harness_config.
+Days run 04:00-04:00 local time. Slots: morning 04-12, afternoon 12-18, evening 18-04.
+Exit 3 (answer, ask --urgent): written, but herdr-send failed; send the message by hand.
+Env for tests: TICKET_HOME, TICKET_BY, TICKET_NOW (ISO time), TICKET_NO_HERDR=1, TICKET_HERDR_SEND, TICKET_DORM,
+TICKET_GIT_ROOTS (dirs whose child repos `daily` reads; default ~/Documents/GitHub),
+TICKET_CLAUDE_PROJECTS (transcripts; default ~/.claude/projects), TICKET_CTX_LOG (ctx-handoff log),
+TICKET_PR_SCAN (optional external PR scanner binary).
+"""
+import argparse, datetime, fcntl, hashlib, html, json, os, pathlib, re, secrets, shutil, subprocess, sys, tempfile, time
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(pathlib.Path(__file__).resolve().parent.parent / "lib"),
+        str(
+            pathlib.Path(os.environ.get("XDG_DATA_HOME") or pathlib.Path.home() / ".local/share")
+            / "herdr-harness/lib"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+
+from harness_config import (  # noqa: E402
+    ORCH_ROLES as SHARED_ORCH_ROLES,
+    harness_home,
+    hc_core_up as _shared_hc_core_up,
+    is_temp_root,
+    lead_orchestrator,
+    local_tz,
+    repo_paths,
+    resolve_bin,
+)
+
+HOME = harness_home("TICKET_HOME")
+TASKS = HOME / "tasks"
+STORE = TASKS / "tasks.jsonl"
+BOARD_NEXT = TASKS / "board.next.json"
+NEEDS_USER = TASKS / "needs-user.md"
+GOALS = HOME / "goals.json"
+
+SYNC_STATE = TASKS / "inbox-sync-state.json"
+MODE = TASKS / "mode.json"
+BOARD_LIVE = HOME / "board.json"
+DECISIONS = HOME / "decisions"
+DAILY = HOME / "daily"
+LEAD = lead_orchestrator(HOME)
+SLOTS = ["morning", "afternoon", "evening"]
+SCHEMA = "herdr-harness-board/v1"
+STATUSES = ["backlog", "in_progress", "waiting_user", "blocked", "review", "done"]
+ARCHIVED = "archived"   # only `ticket archive` writes it; not in STATUSES (put cannot set it)
+HEALTH = ["ok", "attention", "blocked", "retired"]
+TICKET_KEYS = ["id", "title", "status", "dependsOn", "needsUser", "owner", "note", "project", "goal", "milestone"]
+PROJECT_KEYS = ["id", "name", "workspace", "orchestrator", "repo", "health", "summary"]
+ID_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)+$")
+EVIDENCE_RE = {
+    "sha": re.compile(r"^[0-9a-f]{7,40}$"),
+    "pr": re.compile(r"^[\w.-]+/[\w.-]+#\d+$"),
+    "run": re.compile(r"^\S+$"),
+    "path": re.compile(r"^/\S.*$"),
+    "url": re.compile(r"^https?://\S+$"),
+    "none": re.compile(r"^\S.*$"),
+}
+# none:<reason> may stand alone as done evidence only for these outcomes.
+NONE_OK_RE = re.compile(r"^none:.*(cancel|supersed|decid)", re.I)
+# Temp space gets cleaned, so a path: there is not lasting proof that work is done.
+TEMP_PREFIXES = ("/private/tmp", "/tmp", "/private/var/folders", "/var/folders")
+
+
+def is_temp_path(ev):
+    """True for path: evidence in OS temp dirs or any scratchpad folder."""
+    kind, _, val = ev.partition(":")
+    if kind != "path":
+        return False
+    if is_temp_root(val):
+        return True
+    for p in {val, os.path.realpath(val)}:
+        if any(p == t or p.startswith(t + "/") for t in TEMP_PREFIXES) or "/scratchpad/" in p + "/":
+            return True
+    return False
+
+
+def _harness_cli(name, env_var):
+    val = (os.environ.get(env_var) or "").strip()
+    if val:
+        return os.path.expanduser(val)
+    sibling = pathlib.Path(__file__).resolve().parent / name
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return resolve_bin(name, env_var, HOME)
+
+
+# Local clones used by `ticket check`; configured via harness config repo_paths.
+IMPORT_REPO_PATHS = {k: str(v) for k, v in repo_paths(HOME).items()}
+
+
+class Reject(Exception):
+    pass
+
+
+def now():
+    return os.environ.get("TICKET_NOW") or datetime.datetime.now(local_tz()).isoformat(timespec="seconds")
+
+
+def parse_time(s):
+    try:
+        t = datetime.datetime.fromisoformat(s.replace(" ", "T"))
+    except (ValueError, AttributeError):
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=local_tz())
+
+
+def hc_core_up():
+    if os.environ.get("TICKET_NO_HC"):
+        return False
+    return _shared_hc_core_up()
+
+
+def hc_get_self():
+    """`hc get $HC_TERMINAL_ID` as a dict, or None (no hc terminal, TICKET_NO_HC, core down, hc failed)."""
+    tid = os.environ.get("HC_TERMINAL_ID")
+    if not tid or os.environ.get("TICKET_NO_HC") or not hc_core_up():
+        return None
+    try:
+        p = subprocess.run([tool("hc"), "get", tid, "--json"], capture_output=True, text=True, timeout=3,
+                           stdin=subprocess.DEVNULL)
+        d = json.loads(p.stdout) if p.returncode == 0 else None
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
+def hc_name():
+    d = hc_get_self()
+    return (d.get("name") or None) if d else None
+
+
+def ancestor_tree():
+    """r6: {pid: start time (epoch s)} for this process and every parent up to pid 1, nearest first (one
+    `ps -A` call). Empty (unknown) when ps fails or exits non-zero, when this process's row does not name
+    its real parent, when a row of the chain is missing or has no readable start time, when the chain loops,
+    or when one pid has two different rows (r5 #2: a later row must not silently replace the first)."""
+    return ancestor_chain()[0]
+
+
+def ancestor_chain():
+    """Return (ancestor_tree, {pid: executable path}) for the chain; ({}, {}) when unknown. One `ps -A` call gives
+    the chain; the paths come from the OS kernel (exe_path), not from ps comm."""
+    import time
+    ps_bin = resolve_bin("ps", None, HOME) or "/bin/ps"
+    try:
+        p = subprocess.run([ps_bin, "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True,
+                           timeout=5, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError):
+        return {}, {}
+    if p.returncode != 0:
+        return {}, {}
+    rows = {}
+    for line in p.stdout.splitlines():
+        f = line.split(None, 2)
+        if len(f) < 2 or not (f[0].isdigit() and f[1].isdigit()):
+            continue
+        row = (int(f[1]), f[2].strip() if len(f) > 2 else "")
+        if rows.setdefault(int(f[0]), row) != row:
+            return {}, {}
+    me = os.getpid()
+    if rows.get(me, (None,))[0] != os.getppid():
+        return {}, {}
+    tree, pid = {}, me
+    while True:
+        if pid in tree or pid not in rows:
+            return {}, {}
+        ppid, raw = rows[pid]
+        try:
+            tree[pid] = time.mktime(time.strptime(raw, "%a %b %d %H:%M:%S %Y"))
+        except (ValueError, OverflowError):
+            return {}, {}
+        if pid == 1:
+            if ppid != 0:
+                return {}, {}
+            break
+        pid = ppid
+    return tree, {q: exe_path(q) for q in tree}
+
+
+def exe_path(pid):
+    """Executable file of pid as the kernel knows it (/proc on Linux, libproc on macOS), or None."""
+    if sys.platform.startswith("linux"):
+        try:
+            return os.readlink(f"/proc/{int(pid)}/exe")
+        except (OSError, ValueError):
+            return None
+    import ctypes
+    try:
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        buf = ctypes.create_string_buffer(4096)
+        n = lib.proc_pidpath(int(pid), buf, ctypes.c_uint32(4096))
+        return buf.value.decode("utf-8", "replace") if n > 0 else None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+# Known programs by full path; "~" is real_home(). Segments may use * (one segment).
+TERMINAL_HOSTS = (   # whose children are hc terminal processes (`hc hold` runs the same herdr-core binary)
+    "~/.local/bin/hc", "~/.local/bin/herdr-core",
+    "/usr/local/bin/hc", "/usr/local/bin/herdr-core", "/usr/bin/hc",
+    "~/.local/share/herdr-core/active/Herdr Core.app/Contents/MacOS/herdr-core",
+    "~/.local/share/herdr-core/versions/*/Herdr Core.app/Contents/MacOS/herdr-core",
+)
+KNOWN_LAYERS = (     # may run between ticket and its terminal host, the terminal process included
+    "/bin/zsh", "/bin/bash", "/bin/sh", "/bin/dash", "/usr/bin/env",
+    "/usr/bin/zsh", "/usr/bin/bash", "/usr/bin/sh", "/usr/bin/dash",
+    "/opt/homebrew/Cellar/zsh/*/bin/zsh", "/opt/homebrew/Cellar/bash/*/bin/bash",
+    "/opt/homebrew/Cellar/python@3.*/*/Frameworks/Python.framework/Versions/3.*/Resources/Python.app/Contents/MacOS/Python",
+    "/opt/homebrew/Cellar/python@3.*/*/Frameworks/Python.framework/Versions/3.*/bin/python3.*",
+    "/usr/bin/python3", "/usr/bin/python3.*", "/usr/local/bin/python3", "/usr/local/bin/python3.*",
+    "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/*/Resources/Python.app/Contents/MacOS/Python",
+    "~/.local/share/claude/versions/*", "/usr/local/bin/claude",       # claude
+    "~/.codex/packages/standalone/releases/*/bin/codex", "/usr/local/bin/codex",  # codex
+    "~/.local/bin/agy",                                                 # agy
+    "/opt/homebrew/Cellar/node/*/bin/node", "/usr/bin/node", "/usr/local/bin/node",  # node / pi
+)
+
+
+def _path_known(path, patterns):
+    """True when the real path of path matches one of patterns, segment by segment (a plain pattern also
+    matches what it resolves to, e.g. ~/.local/bin/hc -> the herdr-core binary)."""
+    import fnmatch
+    if not path:
+        return False
+    home = str(real_home())
+    parts = os.path.realpath(path).split("/")
+    for pat in patterns:
+        full = home + pat[1:] if pat.startswith("~/") else pat
+        if "*" not in full:
+            if parts in (full.split("/"), os.path.realpath(full).split("/")):
+                return True
+            continue
+        pp = full.split("/")
+        if len(pp) == len(parts) and all(fnmatch.fnmatchcase(x, y) for x, y in zip(parts, pp)):
+            return True
+    return False
+
+
+def terminal_process(tree, paths):
+    """r8 -> (pid, None) for the terminal process: walking up from this process, the first one whose parent
+    is a terminal host; or (None, reason). Every process on the way, the terminal process included, must be
+    a known program (KNOWN_LAYERS, by full path); this process itself is ticket. An unknown program anywhere
+    on the way proves nobody, so a host that is not recognised can never make the walk skip a terminal.
+    A test store may also name host pids in TICKET_TEST_CORE_PID (comma-separated)."""
+    test_cores = set()
+    if test_store():
+        test_cores = {int(x) for x in os.environ.get("TICKET_TEST_CORE_PID", "").split(",") if x.strip().isdigit()}
+    chain = list(tree)
+    for i, (pid, parent) in enumerate(zip(chain, chain[1:])):
+        if i and not _path_known(paths.get(pid), KNOWN_LAYERS):
+            return None, f"an unknown program runs between ticket and its hc terminal: {paths.get(pid)} (pid {pid})"
+        if parent in test_cores or _path_known(paths.get(parent), TERMINAL_HOSTS):
+            return pid, None
+    return None, "this process does not run inside an hc terminal (no herdr-core parent in its chain)"
+
+
+def ancestor_pids():
+    """This process and all its parents; empty set when the tree is unknown (see ancestor_tree)."""
+    return set(ancestor_tree())
+
+
+def who_trusted():
+    """P9: the caller's name only when it is proved: an hc terminal whose process (pid or foreground.pid)
+    is an ancestor of this process. Env vars (--by, TICKET_BY, HERDR_PANE_ID, HC_TERMINAL_ID alone) are
+    claims, not proof. Limit: a program that fakes both the hc binary and the pid can still pass."""
+    d = hc_get_self()
+    if not d or not d.get("name"):
+        return None
+    pids = {d.get("pid"), (d.get("foreground") or {}).get("pid") if isinstance(d.get("foreground"), dict) else None}
+    pids = {x for x in pids if isinstance(x, int) and x > 1}
+    return d["name"] if pids & ancestor_pids() else None
+
+
+def real_home():
+    import pwd
+    return pathlib.Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _same(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+_TEST_STORE = None
+
+
+def test_store():
+    """A test store is $TICKET_HOME/$HERDR_HARNESS_HOME inside an OS temp root that is not the default store
+    by file identity. Only a test store trusts TICKET_TEST_TRUST_BY."""
+    global _TEST_STORE
+    if _TEST_STORE is None:
+        _TEST_STORE = _is_test_store()
+    return _TEST_STORE
+
+
+def _is_test_store():
+    if not (os.environ.get("TICKET_HOME") or os.environ.get("HERDR_HARNESS_HOME")):
+        return False
+    try:
+        h = HOME.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    if not is_temp_root(h):
+        return False
+    real = real_home() / ".local/state/herdr-harness"
+    if _same(h, real) or _same(TASKS, real / "tasks") or _same(STORE, real / "tasks/tasks.jsonl"):
+        return False
+    return True
+
+
+def tool(name):
+    """Resolve hc / herdr via harness_config."""
+    return resolve_bin(name, None, HOME)
+
+
+def who_privileged(a, action):
+    """(name, via) for answer / mode: proved hc identity; on a test store only, TICKET_TEST_TRUST_BY=1 lets
+    --by / TICKET_BY count (via "test"). Anything else is refused."""
+    name = who_trusted()
+    if name:
+        claimed = getattr(a, "by", None) or os.environ.get("TICKET_BY")
+        if claimed and claimed != name:
+            print(f"ticket: ignoring --by/TICKET_BY {claimed!r}: hc says you are {name}", file=sys.stderr)
+        return name, "hc"
+    if os.environ.get("TICKET_TEST_TRUST_BY") == "1" and test_store():
+        return who(a), "test"
+    raise Reject(f"cannot verify who is running `ticket {action}`: only {LEAD} may, from its own hc terminal "
+                 f"(--by, TICKET_BY and HERDR_PANE_ID do not count). Workers: clear your own question with "
+                 f"`ticket answered <id> --note …`; otherwise ask {LEAD}.")
+
+
+def herdr_name():
+    # In an hc terminal, HERDR_* can leak from the environment the core was started with: never ask herdr there.
+    if os.environ.get("HC_TERMINAL_ID"):
+        return None
+    if os.environ.get("TICKET_NO_HERDR") or not os.environ.get("HERDR_ENV"):
+        return None
+    pane = os.environ.get("HERDR_PANE_ID")
+    try:
+        if not pane:
+            p = subprocess.run([tool("herdr"), "pane", "current", "--current"], capture_output=True, text=True, timeout=10)
+            pane = json.loads(p.stdout)["result"]["pane"]["pane_id"]
+        p = subprocess.run([tool("herdr"), "agent", "list"], capture_output=True, text=True, timeout=10)
+        for a in json.loads(p.stdout)["result"]["agents"]:
+            if a.get("pane_id") == pane and a.get("name"):
+                return a["name"]
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def who(args, required=True):
+    by = getattr(args, "by", None) or os.environ.get("TICKET_BY") or hc_name() or herdr_name()
+    if not by and required:
+        raise Reject("cannot tell who is writing: pass --by <agent-name> (no hc or herdr agent name here)")
+    return by
+
+
+# ---------- lead closes a worker's ticket ----------
+
+USER = "user"
+CLOSERS_ALWAYS = (LEAD, USER)   # may close any ticket that has a lead, next to the lead itself
+# r6: USER can only be proved on a test store (TICKET_TEST_TRUST_BY=1); elsewhere no claim counts.
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def load_roles():
+    """roles.json next to the store ($TICKET_HOME/roles.json). Missing or bad file -> {} (no lead anywhere)."""
+    try:
+        d = json.loads((HOME / "roles.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def lead_of(st, roles):
+    """The lead of ticket state st: its `lead` field, else roles.json parent of the owner. A lead equal to the
+    owner, or blank, is no lead. A parent that is not itself in roles.json still counts."""
+    owner = st.get("owner")
+    lead = st.get("lead")
+    r = roles.get(owner) if owner else None
+    parent = r.get("parent") if isinstance(r, dict) else None
+    if isinstance(lead, str) and lead.strip() and lead == owner:
+        # r3 (P1-2): the explicit lead became the owner (old data, direct edit): not "no lead". The owner's
+        # own parent, else lead orchestrator, closes it. (`put` clears the field when the lead takes a ticket.)
+        lead = parent if isinstance(parent, str) and parent.strip() and parent != owner else LEAD
+        return None if lead == owner else lead
+    if not lead:
+        lead = parent
+    if not isinstance(lead, str) or not lead.strip() or lead == owner:
+        return None
+    return lead
+
+
+GATE_TOTAL_S = 5.0      # r2 (P2-5): the whole identity scan stops after this many seconds ...
+GATE_MAX_CALLS = 200    # ... or this many hc calls; then nothing is proved (and a gated write is refused)
+PID_START_SLACK_S = 5   # r6: an hc terminal's pid must have started within this many s of the terminal record
+
+
+class GateTimeout(Exception):
+    pass
+
+
+def _gate_hc(args, sess=None, budget=None):
+    """Run the hc binary for the gate. On the real store this ignores TICKET_NO_HC (a caller could set it).
+    budget: {"deadline": monotonic s, "calls": n}; raises GateTimeout when it is used up."""
+    import time
+    timeout = 3
+    if budget is not None:
+        left = budget["deadline"] - time.monotonic()
+        if left <= 0 or budget["calls"] >= GATE_MAX_CALLS:
+            raise GateTimeout()
+        budget["calls"] += 1
+        timeout = min(timeout, left)
+    env = None
+    if not test_store():
+        # hc reads these too: a caller could point hc at a fake state dir, socket, config or session
+        # (r11, Claude r10 P3-3: HC_SOCKET dropped; XDG_CONFIG_HOME and HOME fixed to the real ones)
+        drop = ("XDG_STATE_HOME", "HC_TERMINAL_SOCKET", "HC_SESSION", "HC_SOCKET", "XDG_CONFIG_HOME", "HOME")
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env["HOME"] = str(real_home())
+        env["XDG_STATE_HOME"] = str(real_home() / ".local/state")
+        env["XDG_CONFIG_HOME"] = str(real_home() / ".config")
+        env["HC_SESSION"] = sess or "default"
+    try:
+        p = subprocess.run([tool("hc"), *args], capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env=env)
+        return json.loads(p.stdout) if p.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        if budget is not None and budget["deadline"] - time.monotonic() <= 0:
+            raise GateTimeout()
+        return None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _probe_core(path, timeout=1.0):
+    """"up" (connect works), "down" (no socket file, or connection refused), else "error". r6: only "up"
+    matters; a session that is down or fails to answer simply proves nobody."""
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(max(0.01, timeout))
+    try:
+        s.connect(str(path))
+        return "up"
+    except (FileNotFoundError, ConnectionRefusedError):
+        return "down"
+    except OSError:
+        return "error"
+    finally:
+        s.close()
+
+
+def hc_state_root():
+    """The real hc state dir (never the caller's XDG_STATE_HOME)."""
+    return real_home() / ".local/state/herdr-core"
+
+
+def _gate_sessions(budget=None):
+    """-> (live sessions, sessions that failed to answer). Test store: only the caller's session (lists).
+    Real store: every session under the real state dir; the caller's XDG_STATE_HOME and HC_SESSION cannot
+    hide a core. one thread per socket, all sharing one absolute deadline (at most 1 s, and
+    never past the budget), so nothing queues. Live sessions come back as a generator, in the order their
+    probes answer: the scan reads a healthy session while hung ones are still waiting. The errors list
+    fills as probes finish; read it after the generator is used up."""
+    import queue, threading, time
+
+    def left():
+        if budget is None:
+            return 1.0
+        t = budget["deadline"] - time.monotonic()
+        if t <= 0:
+            raise GateTimeout()
+        return min(1.0, t)
+    if test_store():
+        sess = os.environ.get("HC_SESSION") or "default"
+        state_dir = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        r = _probe_core(os.path.join(state_dir, "herdr-core", sess, sess + ".sock"), left())
+        return ([None] if r == "up" else []), ([sess] if r == "error" else [])
+    root = hc_state_root()
+    try:
+        names = sorted(d.name for d in root.iterdir() if d.is_dir())
+    except OSError:
+        names = []
+    first = [n for n in (os.environ.get("HC_SESSION"), "default") if n]
+    order = list(dict.fromkeys(first + names))
+    deadline = time.monotonic() + left()
+    results, errors = queue.Queue(), []
+
+    def probe(sess):
+        try:
+            r = _probe_core(root / sess / (sess + ".sock"), max(0.01, deadline - time.monotonic()))
+        except Exception:
+            r = "error"
+        results.put((sess, r))
+    for sess in order:
+        threading.Thread(target=probe, args=(sess,), daemon=True).start()
+
+    def live():
+        for _ in order:
+            try:
+                sess, r = results.get(timeout=max(0.0, deadline - time.monotonic()) + 0.05)
+            except queue.Empty:
+                return   # the rest did not answer by the deadline
+            if r == "up":
+                yield sess
+            elif r == "error":
+                errors.append(sess)
+    return live(), errors
+
+
+def gate_identity():
+    """r7/r8 (positive proof of the nearest layer only) -> (name, "hc", None), else (None, None, reason).
+    Nothing is ever inferred from what the scan did NOT find: a failed, partial or slow scan proves nobody.
+    One ps call gives this process's ancestor chain; the kernel gives each executable path. The terminal
+    process is found by terminal_process (r8: every layer up to the first host must be a known program). Only a record for exactly that pid can
+    prove who is calling (Codex r6 #1): proving some farther ancestor is not proving the caller, so a record
+    for an outer terminal never counts, whatever the scan missed. The record proves its name when: hc says it
+    is live; its pid is the terminal process; that process started within PID_START_SLACK_S of the record
+    (created_ms), so a reused or stale pid does not match; and a second ps after the hc calls shows the same
+    terminal process with the same start. The foreground pid is not used. Every terminal of every live session
+    is read ($HC_TERMINAL_ID first); two different names for that pid prove nobody. The scan stops after
+    GATE_TOTAL_S s or GATE_MAX_CALLS hc calls; a record for the terminal process found by then still counts.
+    (i) the proved name must have exactly one
+    live terminal across every session read (hc keeps names unique only inside one core); (ii) it must not be
+    parked in $TICKET_HOME/dorm.json nor marked retired in roles.json (parked_or_retired). Not covered: a
+    lead that is neither live nor parked (its terminal died), and a duplicate in a session the scan did not
+    reach before its time limit (README limit 2)."""
+    import time
+    if test_store() and os.environ.get("TICKET_NO_HC"):
+        return None, None, "TICKET_NO_HC on a test store"
+    budget = {"deadline": time.monotonic() + GATE_TOTAL_S, "calls": 0}
+    found = []  # filled by _gate_scan as it goes, so a timeout keeps what was already proved
+    live = {}   # r9/r11: name -> {terminal key: "session/address"} of every live terminal record read
+    tree, paths = ancestor_chain()
+    if not tree:
+        return None, None, "ps failed or the process tree is incomplete"
+    root, why = terminal_process(tree, paths)
+    if root is None:
+        return None, None, why
+    try:
+        sessions, errors = _gate_sessions(budget)
+        seen = []
+
+        def counted():
+            for sess in sessions:
+                seen.append(sess)
+                yield sess
+        _gate_scan(counted(), tree, root, budget, found, live)
+        if not seen:
+            return None, None, "no hc core answers" + (f" (no answer from {', '.join(errors)})" if errors else "")
+    except GateTimeout:
+        if not found:
+            return None, None, f"the hc scan took longer than {GATE_TOTAL_S:g} s or {GATE_MAX_CALLS} calls"
+    if not found:
+        return None, None, f"no live hc terminal record for this process's terminal (pid {root})"
+    names = sorted(set(found))
+    if len(names) != 1:
+        return None, None, "two hc terminals claim the same process: " + ", ".join(names)
+    twins = live.get(names[0]) or {}
+    if len(twins) > 1:   # r9 (i); r11: one process seen from two sessions is one terminal
+        where = ", ".join(sorted(twins.values()))
+        return None, None, f"{len(twins)} live hc terminals are named {names[0]} ({where})"
+    why = parked_or_retired(names[0])
+    if why:              # r9 (ii)
+        return None, None, why
+    tree2, paths2 = ancestor_chain()
+    if terminal_process(tree2, paths2)[0] != root or tree2.get(root) != tree[root]:
+        return None, None, "the process tree changed during the check"
+    return names[0], "hc", None
+
+
+def _gate_scan(sessions, tree, root, budget, found, live=None):
+    """Append the name of every live terminal record that proves the terminal process root (gate_identity)
+    to found. found is the caller's list, so it keeps the matches when GateTimeout is raised. r9: live (a
+    dict, also the caller's) gets, for every live record read whatever its pid, name -> {key: "session/address"}.
+    key is the process (pid, created_ms), so the same terminal read through two
+    sessions (a socket symlink) counts once, while every session is still read; a record without a usable
+    pid or created_ms is keyed by its session and address, so it never merges with another."""
+
+    def add(d, sess):
+        if not isinstance(d, dict) or not isinstance(d.get("name"), str) or not d["name"]:
+            return
+        if live is not None and d.get("state") == "live":
+            pid, made = d.get("pid"), d.get("created_ms")
+            ok = isinstance(pid, int) and not isinstance(pid, bool) and isinstance(made, (int, float)) \
+                and not isinstance(made, bool)
+            key = ("proc", pid, made) if ok else ("rec", sess, str(d.get("address")))
+            live.setdefault(d["name"], {}).setdefault(key, f"{sess}/{d.get('address')}")
+        created = d.get("created_ms")
+        if d.get("state") != "live" or d.get("pid") != root or isinstance(d.get("pid"), bool):
+            return
+        if not isinstance(created, (int, float)) or abs(tree[root] - created / 1000) > PID_START_SLACK_S:
+            return
+        found.append(d["name"])
+
+    tid = os.environ.get("HC_TERMINAL_ID")
+    for sess in sessions:
+        done = set()
+        if tid:
+            d = _gate_hc(["get", tid, "--json"], sess, budget)
+            if isinstance(d, dict):
+                done.add(tid)
+            add(d, sess)
+        ls = _gate_hc(["ls", "--json"], sess, budget)
+        terms = ls.get("terminals") if isinstance(ls, dict) else ls if isinstance(ls, list) else []
+        for t in terms or []:
+            addr = t.get("address") if isinstance(t, dict) else None
+            if addr and addr not in done:
+                done.add(addr)
+                add(_gate_hc(["get", addr, "--json"], sess, budget), sess)
+    return found
+
+
+def parked_or_retired(name):
+    """r9 (ii): -> a reason when name cannot be proved now, else None. Parked: a key of "agents" in
+    $TICKET_HOME/dorm.json (dorm park adds it, dorm wake removes it); a missing dorm.json parks nobody.
+    Retired: its roles.json entry is retired or closed (role_retired, r10). An unreadable or bad file
+    proves nobody."""
+    for fname in ("dorm.json", "roles.json"):
+        try:
+            d = json.loads((HOME / fname).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as e:
+            return f"{fname} cannot be read ({type(e).__name__}), so the dorm/retired check proves nobody"
+        if not isinstance(d, dict):
+            return f"{fname} is not a JSON object, so the dorm/retired check proves nobody"
+        if fname == "dorm.json":
+            agents = d.get("agents") or {}
+            if not isinstance(agents, dict):
+                return "dorm.json agents is not an object, so the dorm check proves nobody"
+            if name in agents:
+                return f"{name} is parked in the dorm (dorm.json); a live terminal with that name is not {name}"
+        else:
+            entry = d.get(name)
+            if isinstance(entry, dict) and role_retired(entry):
+                return f"{name} is retired in roles.json; a live terminal with that name is not {name}"
+    return None
+
+
+def role_retired(entry):
+    """r10/a roles.json entry is retired when "retired" or "closed" is set,
+    or "status" starts with closed/retired (any case). A "reactivated" date makes it active again only when
+    every mark has a date and reactivated is on or after the latest of them. A mark's date is the latest valid
+    YYYY-MM-DD anywhere in its text (retired/closed/status); reactivated must start with a valid YYYY-MM-DD.
+    A mark without a date (retired: true, closed: "user asked", status: "retired") or a reactivated that is
+    not a date: retired."""
+    import datetime, re
+
+    def valid(t):
+        try:
+            return datetime.date.fromisoformat(t)
+        except ValueError:
+            return None
+
+    def latest(v):
+        if not isinstance(v, str):
+            return None
+        days = [d for d in map(valid, re.findall(r"\d{4}-\d{2}-\d{2}", v)) if d]
+        return max(days) if days else None
+    marks = [latest(entry.get(k)) for k in ("retired", "closed") if entry.get(k)]
+    status = str(entry.get("status") or "").strip()
+    if status.lower().startswith(("closed", "retired")):
+        marks.append(latest(status))
+    if not marks:
+        return False
+    back = entry.get("reactivated")
+    m = re.match(r"\d{4}-\d{2}-\d{2}", back.strip()) if isinstance(back, str) else None
+    back = valid(m.group(0)) if m else None
+    if back is None or any(d is None for d in marks):
+        return True
+    return back < max(marks)
+
+
+def lead_gate(tid, op, by, via, reason, old, st, changes, roles):
+    """Lead-gate rules, run under the lock before validate. by is the caller settled by cmd_put (proved hc
+    name, else the claim); via is "hc", "test" (test store with TICKET_TEST_TRUST_BY=1) or None (not proved);
+    reason says why nothing was proved. Mutates changes (lead kept on reassign, verified record)."""
+    caller = by
+    old = old or {}
+    old_owner = old.get("owner")
+    old_lead = lead_of(old, roles) if old else None
+    closers = lambda lead: {lead, *CLOSERS_ALWAYS} - {None}
+
+    def need_proof(what):
+        """A gated write needs a proved caller (hc, or 'test' on a test store). No claim counts, not even
+        `user`: the user asks the lead or lead orchestrator (or runs `! ticket ...` in that agent's pane)."""
+        if via:
+            return
+        raise Reject(f"{tid}: {what} requires verifying your identity, which failed ({reason or 'no proof'}). "
+                     f"Run inside your own hc terminal. --by/TICKET_BY do not count, including --by {USER}: "
+                     f"ask the lead or {LEAD} to handle it (`! ticket ...` in their pane records as that agent).")
+
+    # lead field: only the current lead or lead orchestrator may set, change or clear it
+    # on a ticket without a lead, its owner may add one. Nobody sets themselves as lead.
+    if "lead" in changes:
+        new = changes["lead"]
+        if new is not None and not NAME_RE.match(new):
+            raise Reject(f"bad --lead {new!r}: an agent name (or \"\" to clear)")
+        if (new or None) != old_lead:
+            if new is not None and new == st.get("owner"):
+                raise Reject(f"{tid}: --lead {new} is the owner; a ticket's lead must be someone else")
+            setters = closers(old_lead) if old_lead else {*CLOSERS_ALWAYS, old_owner or st.get("owner")}
+            if caller not in setters:
+                who_may = ", ".join(sorted(setters - {None, USER}))
+                raise Reject(f"{tid}: you ({caller}) cannot change this ticket's lead. Only {who_may} can change it.")
+            if new == caller and caller not in CLOSERS_ALWAYS:
+                raise Reject(f"{tid}: cannot set yourself as lead ({caller}); ask {LEAD} to assign one.")
+            need_proof("changing lead")
+    # reassign: a ticket that had a lead keeps it. Only a closer may give the ticket to the lead.
+    if old_lead and "owner" in changes and changes["owner"] != old_owner:
+        if changes["owner"] == old_lead:
+            if caller not in closers(old_lead):
+                raise Reject(f"{tid}: you cannot hand this ticket to its lead {old_lead}; set review and let "
+                             f"{old_lead} take it (`ticket put {tid} --owner {old_lead}` by {old_lead} or {LEAD})")
+            need_proof("handing ticket to lead")
+            if "lead" not in changes:
+                changes["lead"] = st["lead"] = None
+                st.pop("lead", None)
+        elif "lead" not in changes:
+            changes["lead"] = st["lead"] = old_lead
+
+    to_done = st.get("status") == "done" and old.get("status") != "done"
+    if changes.get("verified") is not None and not (to_done and "status" in changes):
+        raise Reject(f"{tid}: --verified goes with --status done on a ticket that is not done yet "
+                     "(it records how the closer checked the work)")
+    if not to_done or op != "put":
+        return
+    lead = old_lead or lead_of(st, roles)
+    if not lead:
+        if changes.get("verified") is not None:
+            changes["verified"] = {"text": changes["verified"], "by": caller, "at": now(), "via": via or "claim"}
+        return
+    owners = {o for o in (old_owner, st.get("owner")) if o}
+    if caller in owners:
+        raise Reject(f"{tid}: you are the owner ({caller}) and cannot mark this ticket done. Mark it review "
+                     f"so lead {lead} can verify and close it.\n"
+                     f"  ticket put {tid} --status review --evidence <sha:/pr:/path:...> --note \"<check + output>\"\n"
+                     f"    --brief-bg \"<background>\" --brief-look \"<what to inspect>\" --brief-file path:/abs/file\n"
+                     f"  If lead is unavailable, ask {LEAD}.")
+    if caller not in closers(lead):
+        raise Reject(f"{tid}: only lead {lead} or {LEAD} can mark this ticket done (you are {caller}). "
+                     f"Ask the lead to verify it.")
+    need_proof("closing as done")
+    text = changes.get("verified")
+    if not isinstance(text, str) or not text.strip():
+        raise Reject(f"{tid}: closing as done requires --verified \"<one sentence: check run + output>\"")
+    changes["verified"] = {"text": text.strip(), "by": caller, "at": now(), "via": via or "claim"}
+
+
+# ---------- store ----------
+
+def read_events():
+    if not STORE.exists():
+        return []
+    events, bad = [], 0
+    # r3 (P2-4): decode line by line, so one cut UTF-8 character (a write cut short) skips only its own line
+    for n, raw in enumerate(STORE.read_bytes().split(b"\n"), 1):
+        if not raw.strip():
+            continue
+        try:
+            events.append(json.loads(raw.decode("utf-8")))
+        except ValueError:  # UnicodeDecodeError is a ValueError
+            bad += 1
+            print(f"ticket: warning: {STORE}:{n} is not valid JSON/UTF-8, skipped", file=sys.stderr)
+    if bad > 1:
+        print(f"ticket: warning: {bad} bad lines skipped in {STORE}", file=sys.stderr)
+    return events
+
+
+def fold(events):
+    """-> (tickets {id: state}, ticket order, projects {id: state}, project order)."""
+    tickets, torder, projects, porder = {}, [], {}, []
+    for e in events:
+        kind, eid = e.get("kind"), e.get("id")
+        bucket, order = (tickets, torder) if kind == "ticket" else (projects, porder) if kind == "project" else (None, None)
+        if bucket is None:
+            continue
+        if eid not in bucket:
+            bucket[eid] = {"id": eid}
+            order.append(eid)
+        st = bucket[eid]
+        for k, v in e.get("set", {}).items():
+            if v is None:
+                st.pop(k, None)
+            else:
+                st[k] = v
+        if "waitingSince" in e.get("set", {}):
+            # derived: a time taken from board.json/inbox is only a lower bound
+            if st.get("waitingSince") and e.get("op") in ("import", "sync"):
+                st["waitingSinceEstimated"] = True
+            else:
+                st.pop("waitingSinceEstimated", None)
+        if e.get("op") != "migrate":   # askId review P3-2: a migrate line only adds an askId; keep the real writer
+            st["by"], st["at"] = e.get("by"), e.get("at")
+    return tickets, torder, projects, porder
+
+
+class Locked:
+    """Exclusive flock on the store for read-validate-append-render."""
+
+    def __enter__(self):
+        TASKS.mkdir(parents=True, exist_ok=True)
+        self.f = open(STORE, "a+", encoding="utf-8")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def append(self, events):
+        self.f.seek(0, os.SEEK_END)
+        size = os.fstat(self.f.fileno()).st_size
+        if size and os.pread(self.f.fileno(), 1, size - 1) != b"\n":
+            # r2 (P2-6): a write cut short left half a line; end it so the next event stays its own line
+            print(f"ticket: warning: {STORE} did not end with a newline (a cut write); added one", file=sys.stderr)
+            self.f.write("\n")
+        for e in events:
+            self.f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
+        self.f.flush()
+        os.fsync(self.f.fileno())
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def event(kind, eid, op, by, changes, at=None, **extra):
+    return {"v": 1, "kind": kind, "id": eid, "op": op, "by": by, "at": at or now(), "set": changes, **extra}
+
+
+# ---------- question ids ----------
+# Every open question has an askId. An answer or veto that names another id is for an old question and is
+# refused; one for a question already answered is refused too. The check runs inside the store lock.
+ASK_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+ASK_ID_SWITCH = TASKS / "ask-id.json"   # {"required": true}: answer / veto must name --ask
+_KEEP = object()
+
+
+def new_ask_id():
+    return secrets.token_hex(8)
+
+
+def shown_question(t):
+    """The question as answer and the board show it: ask.question, else the note, else the title."""
+    a = t.get("ask") if isinstance(t.get("ask"), dict) else {}
+    return a.get("question") or t.get("note") or t.get("title")
+
+
+def _ask_words(t):
+    a = t.get("ask") if isinstance(t.get("ask"), dict) else {}
+    return json.dumps([shown_question(t), a.get("options")], ensure_ascii=False, sort_keys=True)
+
+
+def ask_mark(t):
+    """What tells one open question from the next: its id, when it opened, its words. None: no open question."""
+    if not t or not t.get("needsUser"):
+        return None
+    return (t.get("askId"), t.get("waitingSince"), _ask_words(t))
+
+
+def ask_id_for(old, changes):
+    """-> the askId a write sets: a new id when needsUser turns true, or when the question or the options change
+    while it stays true; None (cleared) when needsUser is false; _KEEP otherwise (the same question)."""
+    old = old or {}
+    need = changes["needsUser"] if "needsUser" in changes else old.get("needsUser")
+    if not need:
+        return None if old.get("askId") else _KEEP
+    if not old.get("needsUser"):
+        return new_ask_id()
+    new = {k: v for k, v in {**old, **changes}.items() if v is not None}
+    if _ask_words(new) != _ask_words(old):     # askId review P2-4: a new note on a question with no ask text too
+        return new_ask_id()
+    return _KEEP
+
+
+def with_ask_id(old, changes):
+    aid = ask_id_for(old, changes)
+    if aid is not _KEEP:
+        changes["askId"] = aid
+    old = old or {}
+    need = changes["needsUser"] if "needsUser" in changes else old.get("needsUser")
+    if old.get("veto") and "veto" not in changes and (aid is not _KEEP or not need):
+        changes["veto"] = None    # askId review P2-1: the veto was for the question that just closed or changed
+    elif old.get("veto") and need and isinstance(changes.get("ask"), dict) and "default" in changes["ask"]:
+        # the same question, vetoed: its default stays off until the question changes
+        changes["ask"] = {k: v for k, v in changes["ask"].items() if k != "default"}
+        print("ticket: this question was overruled; ignoring --default until a new question is asked", file=sys.stderr)
+    return changes
+
+
+def ask_id_required():
+    try:
+        return json.loads(ASK_ID_SWITCH.read_text(encoding="utf-8")).get("required") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def ask_arg(a, action):
+    """--ask before the lock: its form only. The switch is read in the lock (ask_needed)."""
+    if a.ask is not None and not ASK_ID_RE.match(a.ask):
+        raise Reject(f"--ask {a.ask!r} is not a valid question ID (16 hex chars 0-9/a-f; see ticket show {a.id})")
+
+
+def ask_needed(a, action):
+    """Inside the lock (askId review P2-3): a switch written while this command waited for the lock counts."""
+    if a.ask is not None:
+        return
+    if ask_id_required():
+        raise Reject(f"`ticket {action}` requires --ask <askId> (askId from `ticket show {a.id}`) "
+                     f"to confirm it matches the current question")
+    print(f"ticket: warning: --ask omitted; cannot verify which question of {a.id} this answers.", file=sys.stderr)
+
+
+def check_ask(tid, t, given):
+    """Inside the lock: the ticket waits on the user, and given (when named) is its current question."""
+    if not t.get("needsUser"):
+        raise Reject(f"{tid} is not waiting on the user: the answer was already recorded or closed. Nothing written.")
+    cur = t.get("askId")
+    if given is None:
+        return
+    if not cur:
+        raise Reject(f"{tid} is an older question without an askId; cannot verify --ask {given}. "
+                     f"Run `ticket migrate-ask-ids` first. Nothing written.")
+    if given != cur:
+        raise Reject(f"{tid} question changed: --ask {given} matches an old question; current askId is {cur}. "
+                     f"Nothing written.")
+
+
+# ---------- validation ----------
+
+def check_evidence(ev):
+    kind, sep, val = ev.partition(":")
+    if not sep or kind not in EVIDENCE_RE or not EVIDENCE_RE[kind].match(val):
+        raise Reject(f"bad evidence '{ev}': use sha:<hex7-40>, pr:owner/repo#N, run:<id>, path:/abs/file, "
+                     "url:https://..., or none:<reason>")
+    return ev
+
+
+def sha_known(sha, repo, projects):
+    """True if commit sha is in repo, else in any known local repo (git_repos)."""
+    has = lambda d: run(["git", "-C", d, "cat-file", "-e", f"{sha}^{{commit}}"])[0] == 0
+    if has(repo):
+        return True
+    others = [r["path"] for r in git_repos(projects).values()]
+    return any(os.path.isdir(d) and has(d) for d in others if os.path.realpath(d) != os.path.realpath(repo))
+
+
+def validate(tid, st, old, tickets, projects):
+    """Validate the merged state st of ticket tid (old = previous state or None)."""
+    if not ID_RE.match(tid):
+        raise Reject(f"bad id '{tid}': lowercase words joined by '-', starting with the project prefix")
+    if not st.get("title"):
+        raise Reject(f"{tid} is new: --title is required")
+    if st.get("project") not in projects:
+        raise Reject(f"{tid}: unknown project '{st.get('project')}' (known: {', '.join(sorted(projects))})")
+    if not tid.startswith(st["project"] + "-"):
+        raise Reject(f"{tid}: id must start with the project prefix '{st['project']}-'")
+    if old and old.get("project") != st["project"]:
+        raise Reject(f"{tid} belongs to project {old.get('project')}; a ticket cannot move projects")
+    if st.get("status") not in STATUSES and st.get("status") != ARCHIVED:
+        raise Reject(f"{tid}: status '{st.get('status')}' is not one of {'|'.join(STATUSES)}")
+    for d in st.get("dependsOn", []):
+        if d not in tickets and d != tid:
+            raise Reject(f"{tid}: dependsOn unknown ticket '{d}'")
+        if d == tid:
+            raise Reject(f"{tid}: a ticket cannot depend on itself")
+    if st.get("handoff") and not st["handoff"].startswith("/"):
+        raise Reject(f"{tid}: --handoff must be an absolute path")
+    if st["needsUser"] and st["status"] in ("done", "backlog"):
+        raise Reject(f"{tid} is waiting on the user; run `ticket answered {tid}` before setting {st['status']}")
+    to_done = st["status"] == "done" and (old or {}).get("status") != "done"
+    old_ev = (old or {}).get("evidence", [])
+    strict = os.environ.get("TICKET_EVIDENCE_STRICT") != "0"
+    if to_done:
+        evs = st.get("evidence", [])
+        if not evs:
+            raise Reject(f"{tid}: status done needs --evidence (sha:/pr:/run:/path:/url:, or none:<reason> --approved-by <name>)")
+        lasting = [e for e in evs if not e.startswith("none:") and not is_temp_path(e)]
+        if strict:
+            if not lasting:
+                ap = st.get("_approvedNow")  # only an approval given in this same write counts
+                if not ap and any(is_temp_path(e) for e in evs):
+                    raise Reject(f"{tid}: done evidence only points to temp space (OS temp dir or scratchpad), "
+                                 "which gets cleaned. Put the output in the repo or harness state dir, and give that "
+                                 "path: (or sha:/pr:/run:/url:) instead")
+                if not ap:
+                    raise Reject(f"{tid}: done needs real evidence (sha:/pr:/run:/path:/url:). Work that was cancelled, "
+                                 "superseded or decided: none:<reason> --approved-by <who decided; not the owner>")
+                if ap == st.get("owner"):
+                    raise Reject(f"{tid}: --approved-by {ap} is the owner; it must be someone else")
+        else:
+            if all(e.startswith("none:") for e in evs) and not any(NONE_OK_RE.search(e) for e in evs):
+                raise Reject(f"{tid}: done needs real evidence (sha:/pr:/run:/path:/url:); none:<reason> alone "
+                             "is only for work that was cancelled, superseded or decided")
+            if not lasting and any(is_temp_path(e) for e in evs) and not any(NONE_OK_RE.search(e) for e in evs):
+                raise Reject(f"{tid}: done evidence only points to temp space, which gets cleaned")
+    # P8: at done, every piece of evidence is looked up; after that, only new pieces.
+    done = st["status"] == "done"
+    todo = list(st.get("evidence", [])) if to_done else [e for e in st.get("evidence", []) if e not in old_ev]
+    unverified = []
+    for ev in todo:
+        kind, _, val = ev.partition(":")
+        if not strict or not done:
+            if kind == "path" and not os.path.exists(val):
+                raise Reject(f"{tid}: evidence {ev}: path does not exist")
+            if kind == "sha":
+                proj = projects.get(st["project"], {})
+                repo = os.path.expanduser(proj.get("repoPath") or "")
+                if repo and os.path.isdir(repo) and not sha_known(val, repo, projects):
+                    raise Reject(f"{tid}: evidence {ev}: commit not found in {repo} (project repoPath) or any "
+                                 f"local repo. Fetch it, or give pr:/url:/path: evidence instead")
+            if done and kind in ("pr", "run", "sha", "path"):
+                unverified.append(ev)  # TICKET_EVIDENCE_STRICT=0
+            continue
+        res = verify_evidence(tid, ev, projects.get(st["project"], {}), projects)
+        if res == "unverified":
+            unverified.append(ev)
+    if unverified:
+        st["evidenceUnverified"] = list(dict.fromkeys((old or {}).get("evidenceUnverified", []) + unverified))
+
+
+GH_MISSING_RE = re.compile(r"could not resolve|not found|http 404|no pull requests? found|could not find", re.I)
+
+
+def gh_bin():
+    """None = do not ask gh (test store without TICKET_GH, or TICKET_EVIDENCE_OFFLINE=1)."""
+    if os.environ.get("TICKET_EVIDENCE_OFFLINE") == "1":
+        return None
+    if test_store():
+        return os.environ.get("TICKET_GH") or None
+    return resolve_bin("gh", None, HOME)
+
+
+def verify_evidence(tid, ev, proj, projects):
+    """P8: -> "ok" | "unverified" (gh could not answer); raises Reject when the evidence is false."""
+    kind, _, val = ev.partition(":")
+    if kind == "path":
+        if not os.path.exists(val):
+            raise Reject(f"{tid}: evidence {ev}: path does not exist")
+        if is_temp_path(ev):
+            return "ok"  # allowed next to lasting evidence; never enough alone (checked above)
+        real = os.path.realpath(val)
+        home = str(real_home().resolve())
+        if not (real == home or real.startswith(home + "/")):
+            raise Reject(f"{tid}: evidence {ev}: not under {home}; point to the work's own output")
+        if os.path.isfile(real) and os.path.getsize(real) == 0:
+            raise Reject(f"{tid}: evidence {ev}: the file is empty")
+        if os.path.isdir(real) and not any(os.scandir(real)):
+            raise Reject(f"{tid}: evidence {ev}: the folder is empty")
+        return "ok"
+    if kind == "sha":
+        repo = os.path.expanduser(proj.get("repoPath") or "")
+        if repo and os.path.isdir(repo):
+            if not sha_known(val, repo, projects):
+                raise Reject(f"{tid}: evidence {ev}: commit not found in {repo} (project repoPath) or any local repo")
+            return "ok"
+        res, detail = check_sha_anywhere(val, projects)
+        if res == "missing":
+            raise Reject(f"{tid}: evidence {ev}: {detail}. Fetch it, or give pr:/url:/path: evidence instead")
+        return "ok"
+    if kind in ("pr", "run"):
+        gh = gh_bin()
+        if kind == "pr":
+            repo, num = val.split("#")
+            cmd = ["pr", "view", num, "-R", repo, "--json", "state,mergedAt"]
+        else:
+            repo = github_of(proj)
+            if not repo:
+                return "unverified"
+            cmd = ["run", "view", val, "-R", repo, "--json", "status,conclusion"]
+        if not gh:
+            return "unverified"
+        try:
+            p = subprocess.run([gh, *cmd], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return "unverified"
+        if p.returncode != 0:
+            if GH_MISSING_RE.search(p.stderr + p.stdout):
+                raise Reject(f"{tid}: evidence {ev}: gh cannot find it ({(p.stderr or p.stdout).strip()[:120]})")
+            return "unverified"
+        if kind == "run":
+            try:
+                d = json.loads(p.stdout)
+            except ValueError:
+                return "unverified"
+            if d.get("conclusion") != "success":
+                raise Reject(f"{tid}: evidence {ev}: run conclusion is {d.get('conclusion') or d.get('status')}, "
+                             "not success")
+        return "ok"
+    return "ok"  # url:, none: are not looked up
+
+
+def write_ticket(tid, op, by, changes, proof=None, check=None, gate=None):
+    """Merge changes into ticket tid under the lock, validate, append, render. -> new state.
+    proof: (via, reason) for the R2 lead gate (put only); by is already the settled caller.
+    gate(old): runs first inside the lock, before anything is written or rebuilt (r4, review r3 P3: archive and
+    unarchive check the caller before a rerun mends the board).
+    check(old, changes): runs inside the lock on the current state; it may refuse or fill changes."""
+    with Locked() as lk:
+        tickets, _, projects, _ = fold(read_events())
+        old = tickets.get(tid)
+        if gate and old is not None:
+            gate(old)
+        if old and old.get("status") == ARCHIVED and op != "unarchive":
+            if op == "archive":
+                render_locked()   # a cut after the append left the board behind; mend it
+                raise Reject(f"{tid} is already archived ({(old.get('archived') or {}).get('at')}). Nothing written.")
+            raise Reject(archived_refusal(tid))
+        if changes.get("status") == ARCHIVED and op != "archive":
+            raise Reject(f"{tid}: use `ticket archive {tid}`, not --status archived")
+        if check:
+            check(old, changes)
+        if old is None and op != "put":
+            raise Reject(f"unknown ticket '{tid}'")
+        if old is None:
+            changes.setdefault("project", tid.split("-", 1)[0])
+            changes.setdefault("status", "backlog")
+            changes.setdefault("dependsOn", [])
+            changes.setdefault("needsUser", False)
+            changes.setdefault("owner", by)
+        if "evidence" in changes:
+            have = list((old or {}).get("evidence", []))
+            changes["evidence"] = have + [e for e in dict.fromkeys(changes["evidence"]) if e not in have]
+        st = {**(old or {}), **changes}
+        st = {k: v for k, v in st.items() if v is not None}
+        if op == "put":
+            lead_gate(tid, op, by, *(proof or (None, "not checked")), old, st, changes, load_roles())
+            st = {k: v for k, v in {**(old or {}), **changes}.items() if v is not None}
+        st["_approvedNow"] = changes.get("approvedBy")
+        validate(tid, st, old, tickets, projects)
+        if st.get("evidenceUnverified"):
+            changes["evidenceUnverified"] = st["evidenceUnverified"]
+        with_ask_id(old, changes)
+        changes = {k: v for k, v in changes.items() if (old or {}).get(k) != v}
+        if changes:  # a no-op write appends nothing
+            lk.append([event("ticket", tid, op, by, changes)])
+            render_locked()
+        # the state this write left, read in the lock. A caller that checks later whether
+        # someone else wrote since (veto, before its message) compares with this, not with a read after the unlock.
+        tickets, _, _, _ = fold(read_events())
+    return tickets[tid]
+
+
+# ---------- views ----------
+
+def load_goals():
+    if not GOALS.exists():
+        return None, lambda tid: (None, None)
+    goals = json.loads(GOALS.read_text(encoding="utf-8"))["goals"]
+    exact, prefixes = {}, []
+    for g in goals:
+        for i, ms in enumerate(g["milestones"]):
+            for m in ms["match"]:
+                if m.endswith("*"):
+                    prefixes.append((m[:-1], (g["id"], i)))
+                else:
+                    exact.setdefault(m, (g["id"], i))
+    prefixes.sort(key=lambda x: -len(x[0]))
+
+    def match(tid):
+        if tid in exact:
+            return exact[tid]
+        return next((hit for pre, hit in prefixes if tid.startswith(pre)), (None, None))
+
+    keys = ("id", "name", "idea", "project", "parallel", "closed", "closedNote")
+    public = [{**{k: g[k] for k in keys if k in g},
+               "milestones": [{"name": ms["name"]} for ms in g["milestones"]]} for g in goals]
+    return public, match
+
+
+def board_ticket(t, goal_of, has_goals):
+    g, mi = goal_of(t["id"]) if has_goals else (t.get("goal"), t.get("milestone"))
+    row = {"id": t["id"], "title": t.get("title", ""), "status": t.get("status"),
+           "dependsOn": t.get("dependsOn", []), "needsUser": bool(t.get("needsUser")),
+           "owner": t.get("owner", "")}
+    if t.get("note"):
+        row["note"] = t["note"]
+    row.update(project=t.get("project"), goal=g, milestone=mi)
+    return row
+
+
+def days_waiting(t, ref=None):
+    since = parse_time(t.get("waitingSince") or "")
+    ref = parse_time(ref or now())
+    return (ref - since).days if since and ref else None
+
+
+def needs_user_sorted(tickets):
+    waiting = [t for t in tickets if t.get("needsUser")]
+    return sorted(waiting, key=lambda t: (parse_time(t.get("waitingSince") or "") or parse_time(now()), t["id"]))
+
+
+def atomic_write(path, text):
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def option_label(o):
+    return f"{o.get('key')}={o.get('text', '')}" if isinstance(o, dict) else str(o)
+
+
+def render_locked():
+    events = read_events()
+    tickets, torder, projects, porder = fold(events)
+    goals, goal_of = load_goals()
+    board = {
+        "schema": SCHEMA,
+        "asOf": max((e.get("at") or "" for e in events), key=lambda s: parse_time(s) or datetime.datetime.min.astimezone(), default=now()),
+        "statusEnum": STATUSES,
+        "projects": [{k: projects[p].get(k, "") for k in PROJECT_KEYS} for p in porder],
+        "tickets": [board_ticket(tickets[i], goal_of, goals is not None) for i in torder
+                    if tickets[i].get("status") != ARCHIVED],
+        # archived tickets are omitted; `ticket ls --archived --json` lists them.
+        "goals": goals if goals is not None else [],
+    }
+    board_text = json.dumps(board, ensure_ascii=False, indent=2) + "\n"
+    atomic_write(BOARD_NEXT, board_text)
+    if board_mode() == "live":
+        atomic_write(BOARD_LIVE, board_text)
+
+    ref = board["asOf"]
+    lines = ["# Waiting on User", "", f"Generated by `ticket render` ({ref}). Do not edit manually. Sorted oldest-first.", ""]
+    waiting = needs_user_sorted(tickets[i] for i in torder)
+    if not waiting:
+        lines.append("No items currently waiting on the user.")
+    else:
+        lines += ["| Days | ID | Project | Question | Options | Recommended | Owner |", "|---|---|---|---|---|---|---|"]
+        for t in waiting:
+            ask = t.get("ask") or {}
+            d = days_waiting(t, now())
+            if d is not None and t.get("waitingSinceEstimated"):
+                d = f">={d}"
+            cell = lambda s: str(s or "").replace("|", "/").replace("\n", " ")
+            lines.append(f"| {'' if d is None else d} | {t['id']} | {t.get('project')} | "
+                         f"{cell(ask.get('question') or t.get('note') or t.get('title'))} | "
+                         f"{cell(' / '.join(option_label(o) for o in ask.get('options') or []))} | {cell(ask.get('rec'))} | "
+                         f"{t.get('owner', '')} |")
+    atomic_write(NEEDS_USER, "\n".join(lines) + "\n")
+
+
+# ---------- commands ----------
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+def out_ok(a, rec):
+    """P4: a write prints one line (`ok <id> <status>`); --json prints the whole record."""
+    if getattr(a, "json", False):
+        return out(rec)
+    state = rec.get("status") or (f"health={rec['health']}" if rec.get("health") else "")
+    print(f"ok {rec.get('id')} {state}".rstrip())
+
+
+LS_MAX = 30  # P4: text rows ls prints without --all
+
+
+def short_error(msg, line_limit=300, total=1500):
+    """P4: no line over `line_limit` characters (start + end kept, so the next step stays), and the message
+    as a whole at most `total` (a field list like the ask gate's stays complete)."""
+    def cut(t, limit):
+        if len(t) <= limit:
+            return t
+        tail = t[-120:]
+        return t[:limit - len(tail) - 9] + " ... (truncated) ... " + tail
+    return cut("\n".join(cut(l, line_limit) for l in str(msg).splitlines()), total)
+
+
+BRIEF_USAGE = ("Submitting for review (--status review) requires 3 plain-language brief fields:\n"
+               "  ticket put <id> --status review --brief-bg \"<background: what and why>\"\n"
+               "      --brief-look \"<what to inspect>\" --brief-file path:/abs/file [--brief-file path:/abs/file2 ...]\n"
+               "  Provide at least one existing file via --brief-file. Disallowed on other statuses.")
+
+
+def review_brief(a):
+    """The brief of a `put --status review`, checked on arguments (sync-inbox/answered/unarchive may leave
+    a ticket in review without a brief). -> dict or None."""
+    given = [f for f, v in (("--brief-bg", a.brief_bg), ("--brief-look", a.brief_look), ("--brief-file", a.brief_file))
+             if v is not None]
+    if a.status != "review":
+        if given:
+            raise Reject(f"{a.id}: {', '.join(given)} can only be used with --status review.\n{BRIEF_USAGE}")
+        return None
+    bg, look = (a.brief_bg or "").strip(), (a.brief_look or "").strip()
+    missing = [f for f, v in (("--brief-bg", bg), ("--brief-look", look), ("--brief-file", a.brief_file)) if not v]
+    if missing:
+        raise Reject(f"{a.id}: review is missing {', '.join(missing)}.\n{BRIEF_USAGE}")
+    files = []
+    for f in a.brief_file:
+        kind, _, val = f.partition(":")
+        if kind != "path" or not EVIDENCE_RE["path"].match(val):
+            raise Reject(f"{a.id}: --brief-file {f!r} must use path:/abs/file (absolute path).\n{BRIEF_USAGE}")
+        if not os.path.isfile(val):
+            raise Reject(f"{a.id}: --brief-file {f!r}: file does not exist (must be a file, not a directory).\n{BRIEF_USAGE}")
+        if f not in files:
+            files.append(f)
+    return {"bg": bg, "look": look, "files": files}
+
+
+DONE_CHECK_TAIL = 1500
+
+
+def done_check_spec(a, by):
+    """--done-check / --done-check-cwd -> the doneCheck to store, "" to clear, None when not given."""
+    if a.done_check is None:
+        if a.done_check_cwd is not None:
+            raise Reject(f"{a.id}: --done-check-cwd must be used together with --done-check.")
+        return None
+    cmd = a.done_check.strip()
+    if not cmd:
+        return ""
+    cwd = a.done_check_cwd or os.getcwd()
+    if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        raise Reject(f"{a.id}: --done-check-cwd {cwd!r} must be an existing directory (absolute path).")
+    return {"cmd": cmd, "cwd": cwd, "by": by, "at": now()}
+
+
+def run_done_check(tid, spec):
+    """Run a ticket's completion check. -> {rc, secs, at, cmd, tail}; rc 124 = over the time limit."""
+    if not isinstance(spec, dict) or not isinstance(spec.get("cmd"), str) or not spec["cmd"].strip():
+        raise Reject(f"{tid}: invalid doneCheck format (requires cmd). Reset with `ticket put {tid} --done-check \"<cmd>\"`.")
+    cwd = spec.get("cwd")
+    if not isinstance(cwd, str) or not os.path.isdir(cwd):
+        raise Reject(f"{tid}: done-check directory {cwd!r} does not exist. Reset with "
+                     f"`ticket put {tid} --done-check \"<cmd>\" --done-check-cwd /abs/dir`.")
+    if os.environ.get("TICKET_IN_DONE_CHECK"):
+        raise Reject(f"{tid}: cannot re-submit for review from inside a done-check (would loop).")
+    try:
+        limit = max(1.0, float(os.environ.get("TICKET_DONE_CHECK_TIMEOUT") or 300))
+    except ValueError:
+        limit = 300.0
+    t0 = time.monotonic()
+    bash_bin = resolve_bin("bash", None, HOME) or "/bin/bash"
+    try:
+        # Its own process group: at the time limit every process the check started is stopped, not only bash.
+        p = subprocess.Popen([bash_bin, "-c", spec["cmd"]], cwd=cwd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                             env={**os.environ, "TICKET_IN_DONE_CHECK": "1"})
+        try:
+            raw, _ = p.communicate(timeout=limit)
+            rc, out = p.returncode, raw.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            import signal
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            raw, _ = p.communicate()
+            rc, out = 124, raw.decode("utf-8", "replace") + f"\n(timed out after {limit:g} s, stopped)"
+    except OSError as e:
+        rc, out = 127, str(e)
+    return {"rc": rc, "secs": round(time.monotonic() - t0, 1), "at": now(), "cmd": spec["cmd"], "cwd": cwd,
+            "tail": out.strip()[-DONE_CHECK_TAIL:], "_out": out}
+
+
+def cmd_donecheck(a):
+    tickets, *_ = fold(read_events())
+    t = tickets.get(a.id)
+    if t is None:
+        raise Reject(f"unknown ticket '{a.id}'")
+    spec = t.get("doneCheck")
+    if not spec:
+        raise Reject(f"{a.id} has no done-check. Set one with `ticket put {a.id} --done-check \"<cmd>\"`.")
+    print(f"# {a.id} done-check (set by {spec.get('by')} at {spec.get('at')})\n# cwd: {spec.get('cwd')}\n# $ {spec.get('cmd')}")
+    run = run_done_check(a.id, spec)
+    print(run["_out"].rstrip())
+    print(f"# exit {run['rc']}, {run['secs']} s")
+    sys.exit(run["rc"])
+
+
+def cmd_put(a):
+    # r2 (P2-4, P3-7): settle who is calling before any check. For done / --lead / --owner the hc ancestor
+    # scan runs first and its name wins over --by / TICKET_BY; every later check and the event use it.
+    # r6: an unproved claim (via None) only picks the refusal message; lead_gate refuses every gated write
+    # without proof, `--by user` included. Only a test store with TICKET_TEST_TRUST_BY=1 trusts the claim.
+    via, reason = None, "not checked"
+    if a.status == ARCHIVED:
+        raise Reject(f"{a.id}: use `ticket archive {a.id}`, not put --status archived")
+    brief = review_brief(a)
+    if a.status == "done" or a.lead is not None or a.owner is not None:
+        claimed = who(a, required=False)
+        pname, via, reason = gate_identity()
+        if not pname and claimed and os.environ.get("TICKET_TEST_TRUST_BY") == "1" and test_store():
+            pname, via = claimed, "test"
+        if pname and claimed and pname != claimed:
+            print(f"ticket: ignoring --by/TICKET_BY {claimed!r}: hc says you are {pname}", file=sys.stderr)
+        by = pname or claimed
+        if not by:
+            raise Reject("cannot tell who is writing: pass --by <agent-name> (no hc or herdr agent name here)")
+    else:
+        by = who(a)
+    ch = {}
+    for k in ("title", "status", "note", "owner", "project", "handoff"):
+        v = getattr(a, k)
+        if v is not None:
+            ch[k] = v
+    if a.lead is not None:
+        ch["lead"] = a.lead.strip() or None
+    if a.contract is not None:
+        c = a.contract.strip()
+        if c and not re.match(r"^[a-z0-9][a-z0-9-]{0,39}$", c):
+            raise Reject(f"bad --contract {a.contract!r}: a contract id (contracts/<id>.md: lowercase, digits, -) or \"\" to clear")
+        ch["contract"] = c or None
+    if a.verified is not None:
+        ch["verified"] = a.verified
+    if brief is not None:
+        ch["brief"] = brief
+    spec = done_check_spec(a, by)
+    if spec is not None:
+        ch["doneCheck"] = spec or None
+        ch["doneCheckRun"] = None     # a result of the old check says nothing about the new one (a review put sets it again)
+    same_check = None
+    if a.status == "review":      # a ticket with a completion check: ticket runs it; a red check is not sent to review
+        stored = spec is None
+        if stored:
+            spec = ((fold(read_events())[0]).get(a.id) or {}).get("doneCheck")
+        run = None
+        if spec:
+            run = run_done_check(a.id, spec)
+            run.pop("_out", None)
+        if stored:                # read outside the lock: the write is refused when the check was set or replaced meanwhile
+            ran = (spec.get("cmd"), spec.get("cwd")) if spec else (None, None)
+
+            def same_check(old, changes):
+                now_spec = (old or {}).get("doneCheck") or {}
+                if (now_spec.get("cmd"), now_spec.get("cwd")) != ran:
+                    raise Reject(f"{a.id}: done-check changed while running; review not saved. Re-run `ticket put`.")
+        if run is not None:
+            if run["rc"] != 0:
+                raise Reject(f"{a.id}: done-check failed (exit {run['rc']}, {run['secs']} s); review not saved.\n"
+                             f"  $ {run['cmd'][:200]}\n{run['tail'][-900:]}\nFix and re-run `ticket put`.")
+            ch["doneCheckRun"] = {**run, "by": by}
+    if a.depends is not None:
+        ch["dependsOn"] = [d.strip() for d in a.depends.split(",") if d.strip()]
+    if a.evidence:
+        ch["evidence"] = [check_evidence(e) for e in a.evidence]
+    if a.approved_by:
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$", a.approved_by):
+            raise Reject(f"bad --approved-by {a.approved_by!r}: an agent name or `user`")
+        if a.approved_by == by:
+            raise Reject(f"--approved-by {a.approved_by} is you; it must be someone else")
+        ch["approvedBy"] = a.approved_by
+    out_ok(a, write_ticket(a.id, "put", by, ch, (via, reason), check=same_check))
+
+
+def parse_options(s):
+    """"A=text; B=text" -> [{key, text}]; legacy "a/b/c" -> ["a", "b", "c"]."""
+    if not s:
+        return []
+    if "=" not in s:
+        return [o.strip() for o in s.split("/") if o.strip()]
+    opts = []
+    for part in re.split(r";", s):
+        if not part.strip():
+            continue
+        k, sep, text = part.partition("=")
+        if not sep or not k.strip() or not text.strip():
+            raise Reject(f"bad --options part '{part.strip()}': use \"A=action -> consequence; B=action -> consequence\"")
+        opts.append({"key": k.strip(), "text": text.strip()})
+    return opts
+
+
+def herdr_send(to, text, *flags):
+    if os.environ.get("TICKET_NO_HERDR") == "1":
+        return 0, "skipped (TICKET_NO_HERDR=1)"
+    exe = _harness_cli("herdr-send", "TICKET_HERDR_SEND")
+    try:
+        p = subprocess.run([exe, to, text, *flags], capture_output=True, text=True, timeout=600)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+
+
+def sent_or_exit(to, rc, res):
+    """herdr-send exit 0 delivered, 3 queued, 2 outbox: all fine. 1: tell the caller, exit 3."""
+    print(f"ticket: herdr-send {to}: exit {rc}: {res}", file=sys.stderr)
+    if rc not in (0, 2, 3):
+        print(f"ticket: the ticket was written, but herdr-send to {to} failed; send the message by hand",
+              file=sys.stderr)
+        sys.exit(3)
+
+
+def parse_terms(s):
+    """"term=plain explanation; term2=plain explanation" -> [{term, plain}]."""
+    terms = []
+    for part in re.split(r";", s or ""):
+        if not part.strip():
+            continue
+        k, sep, text = part.partition("=")
+        if not sep or not k.strip() or not text.strip():
+            raise Reject(f"bad --terms part '{part.strip()}': use \"term=plain explanation; term2=plain explanation\"")
+        terms.append({"term": k.strip(), "plain": text.strip()})
+    return terms
+
+
+def _has_consequence(txt):
+    for arrow in ("→", "->"):
+        if arrow in txt and txt.split(arrow, 1)[1].strip():
+            return True
+    return False
+
+
+def ask_gate(a, tid, tickets):
+    """Refuse an ask that misses required decision-pack fields. Checks only; never rewrites the text.
+    Returns (options, terms)."""
+    miss = []
+    if not (a.context or "").strip():
+        miss.append("--context: 2-5 sentences for someone with no background: what the project or feature is and where it stands")
+    if not (a.why or "").strip():
+        miss.append("--why: why the user must decide now and what stays blocked until they do")
+    opts = parse_options(a.options)
+    if not opts or len(opts) < 2 or not all(isinstance(o, dict) for o in opts):
+        miss.append('--options: at least 2 options as "A=action -> consequence; B=action -> consequence"')
+    else:
+        bad = [o["key"] for o in opts if not _has_consequence(o["text"])]
+        if bad:
+            miss.append(f'--options: option {", ".join(bad)} has no consequence: write "action -> consequence"')
+    keys = [o["key"] for o in opts if isinstance(o, dict)]
+    if not a.rec:
+        miss.append("--rec: the option key you recommend")
+    elif keys and a.rec not in keys:
+        miss.append(f"--rec: '{a.rec}' is not one of the options ({', '.join(keys)})")
+    if not (a.rec_why or "").strip():
+        miss.append("--rec-why: why you recommend it")
+    terms = parse_terms(a.terms)
+    if miss:
+        raise Reject("the question misses decision-pack fields:\n  - " + "\n  - ".join(miss))
+    return opts, terms
+
+
+def cmd_ask(a):
+    by = who(a)
+    tickets, *_ = fold(read_events())
+    old = tickets.get(a.id) or {}
+    if old.get("status") == ARCHIVED:
+        raise Reject(archived_refusal(a.id))     # write_ticket checks again in the lock
+    opts, terms = ask_gate(a, a.id, tickets)
+    ask = {"question": a.question, "context": a.context.strip(), "why": a.why.strip(), "options": opts,
+           "rec": a.rec, "recWhy": a.rec_why.strip(), "terms": terms}
+    if a.urgent:
+        ask["urgent"] = True
+    if a.link:
+        ask["links"] = a.link
+    ch = {"needsUser": True, "ask": ask}
+    if old.get("status") in ("done", "backlog"):
+        raise Reject(f"{a.id} is {old['status']}; set another status before asking the user")
+    keys = [o["key"] for o in opts if isinstance(o, dict)]
+    if a.default is not None:
+        if a.default not in keys:
+            raise Reject(f"--default '{a.default}' is not one of the options ({', '.join(keys)})")
+        ask["default"] = a.default
+    m = re.fullmatch(r"\s*(\d+)\s*d\s*", a.expires or f"{EXPIRES_DAYS}d")
+    if not m or int(m.group(1)) < 1:
+        raise Reject(f"--expires '{a.expires}': write a number of days, e.g. --expires 14d")
+    since = old.get("waitingSince") if old.get("needsUser") and old.get("waitingSince") else now()
+    if since != old.get("waitingSince"):
+        ch["waitingSince"] = since
+    ask["expiresAt"] = (parse_time(since) + datetime.timedelta(days=int(m.group(1)))).isoformat(timespec="seconds")
+    out_ok(a, write_ticket(a.id, "ask", by, ch))
+    if a.urgent:
+        msg = (f"[URGENT DECISION] {a.id}: {a.question}\nContext: {ask['context']}\nWhy decide now: {ask['why']}"
+               + f"\nRecommended: {a.rec} ({ask['recWhy']})")
+        sent_or_exit(LEAD, *herdr_send(LEAD, msg, "--kind", "question", "--ticket", a.id))
+
+
+def cmd_answer(a):
+    by, via = who_privileged(a, "answer")
+    if by != LEAD:
+        raise Reject(f"only {LEAD} records the user's answers (you are {by}); an owner clears its own "
+                     f"question with `ticket answered`")
+    ask_arg(a, "answer")
+    seen = {}
+
+    def check(t, ch):                    # send-redesign: in the lock, so two answers at once record one
+        if t is None:
+            raise Reject(f"unknown ticket '{a.id}'")
+        ask_needed(a, "answer")
+        check_ask(a.id, t, a.ask)
+        ask = t.get("ask") or {}
+        keys = [o["key"] for o in ask.get("options") or [] if isinstance(o, dict)]
+        if a.choice is not None and keys and a.choice not in keys:
+            raise Reject(f"--choice '{a.choice}' is not one of the options {'/'.join(keys)}")
+        question = shown_question(t)
+        ch["answer"] = dict(ch["answer"], question=question)
+        ch["status"] = status_after_wait(a.id, t.get("status"))
+        seen.update(t=t, question=question)
+    answer = {"text": a.text, "question": None, "at": now(), "byVia": via}
+    if a.choice is not None:
+        answer["choice"] = a.choice
+    out_ok(a, write_ticket(a.id, "answer", by, {"needsUser": False, "ask": None, "waitingSince": None, "answer": answer},
+                           check=check))
+    t, question = seen["t"], seen["question"]
+    projects = fold(read_events())[2]
+    owner = t.get("owner") or projects.get(t.get("project"), {}).get("orchestrator")
+    if not owner or owner == by:
+        print(f"ticket: {a.id} is owned by {owner or 'nobody'}; no message sent", file=sys.stderr)
+        return
+    wake_if_dormant(owner)
+    aid = t.get("askId")
+    msg = (f"User answered {a.id}: \"{a.text}\"" + (f" (choice {a.choice})" if a.choice else "")
+           + f"\nQuestion: {question}" + (f" (askId {aid})" if aid else "")
+           + "\nProceed per this decision and update status with `ticket put`.")
+    sent_or_exit(owner, *herdr_send(owner, msg, "--from-user", "--kind", "request", "--ticket", a.id))
+
+
+def cmd_veto(a):
+    """send-redesign: the user overrules an agent's own decision. The ticket waits for the user: status
+    waiting_user and the ask's default removed (the question and its askId stay); the owner is told."""
+    by, via = who_privileged(a, "veto")
+    if by != LEAD:
+        raise Reject(f"only {LEAD} records the user's veto (you are {by})")
+    ask_arg(a, "veto")
+    reason = (a.reason or "").strip()
+    if not reason:
+        raise Reject("provide a short reason for the veto")
+    seen = {}
+
+    def check(t, ch):
+        if t is None:
+            raise Reject(f"unknown ticket '{a.id}'")
+        ask_needed(a, "veto")
+        check_ask(a.id, t, a.ask)
+        if t.get("veto"):
+            raise Reject(f"{a.id} was already overruled ({t['veto'].get('at')}, reason: {t['veto'].get('reason')}). "
+                         f"Nothing written. Wait for the user's answer.")
+        ask = dict(t.get("ask") or {})
+        ask.pop("default", None)
+        ch["ask"] = ask
+        aid = t.get("askId")
+        if not aid:    # an old question with no id gets one here, so the message can name it
+            aid = ch["askId"] = new_ask_id()
+        ch["veto"] = dict(ch["veto"], askId=aid)
+        seen.update(t=t, question=shown_question(t))
+    rec = write_ticket(a.id, "veto", by, {"status": "waiting_user", "veto": {"reason": reason, "at": now(), "byVia": via}},
+                       check=check)
+    out_ok(a, rec)
+    t, mark = seen["t"], ask_mark(rec)
+    projects = fold(read_events())[2]
+    owner = t.get("owner") or projects.get(t.get("project"), {}).get("orchestrator")
+    if not owner or owner == by:
+        print(f"ticket: {a.id} is owned by {owner or 'nobody'}; no message sent", file=sys.stderr)
+        return
+    wake_if_dormant(owner)
+    now_t = fold(read_events())[0].get(a.id)
+    if ask_mark(now_t) != mark or (now_t or {}).get("veto") != rec.get("veto"):
+        print(f"ticket: {a.id} changed or was answered before notification; skipped notifying {owner} (veto recorded)",
+              file=sys.stderr)
+        return
+    aid = rec.get("askId")
+    msg = (f"User overruled default for {a.id}: pause and wait for user reply instead of applying the default.\n"
+           f"Reason: {reason}\nQuestion: {seen['question']}" + (f" (askId {aid})" if aid else "")
+           + "\nIf a user answer arrives for this same ask, follow the answer instead."
+           + (f"\nBefore acting, verify with `ticket show {a.id}` that askId is still {aid} and unresolved." if aid else ""))
+    sent_or_exit(owner, *herdr_send(owner, msg, "--from-user", "--kind", "request", "--ticket", a.id))
+
+
+def cmd_migrate_ask_ids(a):
+    """Give an askId to each open question that has none. Appends one migrate line per ticket and
+    never changes old lines; a second run finds nothing. --dry-run lists them and writes nothing."""
+    by = getattr(a, "by", None) or "ticket-migrate"
+    if a.dry_run:
+        todo = []
+        if STORE.exists():
+            with open(STORE, "r", encoding="utf-8") as f:
+                fcntl.flock(f, fcntl.LOCK_SH)
+                tickets, torder, _, _ = fold(read_events())
+                todo = [i for i in torder if tickets[i].get("needsUser") and not ASK_ID_RE.match(str(tickets[i].get("askId") or ""))]
+        print(json.dumps({"dryRun": True, "tickets": todo, "required": ask_id_required()}, ensure_ascii=False, indent=2))
+        return
+    with Locked() as lk:
+        tickets, torder, _, _ = fold(read_events())
+        todo = [i for i in torder if tickets[i].get("needsUser") and not ASK_ID_RE.match(str(tickets[i].get("askId") or ""))]
+        if not a.dry_run:
+            if todo:
+                lk.append([event("ticket", i, "migrate", by, {"askId": new_ask_id()}) for i in todo])
+                render_locked()
+            if a.require:
+                atomic_write(ASK_ID_SWITCH, json.dumps({"required": True}) + "\n")
+    print(json.dumps({"dryRun": bool(a.dry_run), "tickets": todo, "required": bool(a.require and not a.dry_run) or ask_id_required()},
+                     ensure_ascii=False, indent=2))
+
+
+# ---------- archive ----------
+# Append only: archive writes status archived + archivedFrom; unarchive writes the old status back. Nothing is
+# deleted or moved. Who: the lead of the ticket or CLOSERS_ALWAYS (as for done), proved; --project: the lead orchestrator.
+
+def unarchive_cmd(tid):
+    return f'ticket unarchive {tid} "<reason>"'
+
+
+def archived_refusal(tid):
+    return (f"{tid} is archived and cannot be edited until unarchived. Ask lead or {LEAD} to run:\n  {unarchive_cmd(tid)}\nNothing written.")
+
+
+def proved_caller(a):
+    """(by, via, reason) as for `put --status done`: the hc name wins over --by; via None = not proved."""
+    claimed = who(a, required=False)
+    pname, via, reason = gate_identity()
+    if not pname and claimed and os.environ.get("TICKET_TEST_TRUST_BY") == "1" and test_store():
+        pname, via = claimed, "test"
+    if pname and claimed and pname != claimed:
+        print(f"ticket: ignoring --by/TICKET_BY {claimed!r}: hc says you are {pname}", file=sys.stderr)
+    by = pname or claimed
+    if not by:
+        raise Reject("cannot tell who is writing: pass --by <agent-name> (no hc or herdr agent name here)")
+    return by, via, reason
+
+
+def need_proved(what, via, reason):
+    if not via:
+        raise Reject(f"{what} requires verifying your identity, which failed ({reason or 'no proof'}). "
+                     f"Run inside your own hc terminal. --by/TICKET_BY do not count.")
+
+
+def archive_gate(tid, t, by, via, reason, what):
+    lead = lead_of(t, load_roles())
+    may = {lead, *CLOSERS_ALWAYS} - {None}
+    if by not in may:
+        raise Reject(f"{tid}: only {', '.join(sorted(may - {USER}))} can {what} this ticket (you are {by})")
+    need_proved(f"{tid}: {what}", via, reason)
+
+
+def archive_changes(tid, t, by, via, why):
+    back = status_after_wait(tid, t.get("status")) if t.get("needsUser") else t.get("status")   # r3 (review r2 P3-2)
+    ch = {"status": ARCHIVED, "archivedFrom": back,
+          "archived": {"by": by, "at": now(), "via": via, **({"reason": why} if why else {})}, "unarchived": None}
+    if t.get("needsUser"):
+        ch.update(needsUser=False, ask=None, waitingSince=None)   # --force: the question is closed (askId too)
+    return ch
+
+
+def cmd_archive(a):
+    if bool(a.id) == bool(a.project):
+        raise Reject("provide a ticket id or --project <project>, not both")
+    by, via, reason = proved_caller(a)
+    why = (a.reason or "").strip() or None
+    if a.project:
+        return archive_project(a, by, via, reason, why)
+
+    def check(t, ch):
+        if t is None:
+            return               # write_ticket refuses an unknown ticket
+        if t.get("status") == "done":
+            raise Reject(f"{a.id} is already done (done tickets are not archived). Nothing written.")
+        if t.get("needsUser") and not a.force:
+            aid = t.get("askId")
+            raise Reject(f"{a.id} is waiting on the user" + (f" (askId {aid})" if aid else "")
+                         + ". Pass --force to archive and clear the open question. Nothing written.")
+        ch.update(archive_changes(a.id, t, by, via, why))
+    out_ok(a, write_ticket(a.id, "archive", by, {}, check=check,
+                           gate=lambda t: archive_gate(a.id, t, by, via, reason, "archive")))
+
+
+def archive_project(a, by, via, reason, why):
+    if by != LEAD:
+        raise Reject(f"only {LEAD} can archive an entire project (you are {by})")
+    need_proved(f"archiving project {a.project} ", via, reason)
+    with Locked() as lk:
+        tickets, torder, projects, _ = fold(read_events())
+        if a.project not in projects:
+            raise Reject(f"unknown project '{a.project}' (known: {', '.join(sorted(projects))})")
+        evs, done, waiting, already, bad = [], 0, 0, 0, []
+        for tid in torder:
+            t = tickets[tid]
+            if t.get("project") != a.project:
+                continue
+            if t.get("status") == ARCHIVED:
+                already += 1
+            elif t.get("status") == "done":
+                done += 1
+            elif t.get("needsUser") and not a.force:
+                waiting += 1
+            else:
+                ch = with_ask_id(t, archive_changes(tid, t, by, via, why))
+                try:   # what `ticket archive <id>` would refuse, the batch skips
+                    st = {k: v for k, v in {**t, **ch}.items() if v is not None}
+                    validate(tid, {**st, "_approvedNow": None}, t, tickets, projects)
+                except Reject as e:
+                    bad.append(f"{tid}: {e}")
+                    continue
+                evs.append(event("ticket", tid, "archive", by, {k: v for k, v in ch.items() if t.get(k) != v}))
+        if evs:
+            lk.append(evs)
+        render_locked()   # always; a rerun after a cut mends the board even with 0 left
+    print(f"ok {a.project}: archived {len(evs)}; skipped done {done}; skipped waiting {waiting}"
+          + (" (pass --force to archive and clear questions)" if waiting else "")
+          + (f"; already archived {already}" if already else "")
+          + (f"; skipped invalid {len(bad)} ({'; '.join(bad)}; fix with ticket put)" if bad else ""))
+
+
+def cmd_unarchive(a):
+    by, via, reason = proved_caller(a)
+    why = (a.reason or "").strip()
+    if not why:
+        raise Reject(f"provide a reason to unarchive: {unarchive_cmd(a.id)}")
+
+    def check(t, ch):
+        if t is None:
+            return
+        if t.get("status") != ARCHIVED:
+            render_locked()
+            raise Reject(f"{a.id} is not archived (currently {t.get('status')}). Nothing written.")
+        back = t.get("archivedFrom")
+        un = {"by": by, "at": now(), "via": via, "reason": why}
+        known = set(fold(read_events())[0])
+        deps = t.get("dependsOn") or []
+        drop = [d for d in deps if d == a.id or d not in known]
+        if drop:
+            ch["dependsOn"] = [d for d in deps if d not in drop]
+            un["droppedDependsOn"] = drop
+            print(f"ticket: {a.id}: dropped invalid dependsOn ({', '.join(drop)}): references self or missing ticket", file=sys.stderr)
+        ch.update(status=back if back in STATUSES and back != "done" else "backlog", archivedFrom=None,
+                  archived=None, unarchived=un)
+    out_ok(a, write_ticket(a.id, "unarchive", by, {}, check=check,
+                           gate=lambda t: archive_gate(a.id, t, by, via, reason, "unarchive")))
+
+
+def wake_if_dormant(name):
+    """An owner parked in dorm.json is woken before the answer goes out. A failed wake
+    is reported; the answer is still sent (herdr-send keeps it in the outbox)."""
+    try:
+        parked = json.loads((HOME / "dorm.json").read_text(encoding="utf-8")).get("agents") or {}
+    except (OSError, ValueError, AttributeError):
+        return
+    if name not in parked:
+        return
+    exe = _harness_cli("dorm", "TICKET_DORM")
+    try:
+        p = subprocess.run([exe, "wake", name], capture_output=True, text=True, timeout=120)
+        rc, res = p.returncode, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        rc, res = 1, str(e)
+    print(f"ticket: dorm wake {name}: exit {rc}: {res}", file=sys.stderr)
+    if rc:
+        print(f"ticket: {name} is still in the dorm; the answer goes to its outbox. Run `dorm wake {name}` "
+              f"by hand", file=sys.stderr)
+
+
+def status_after_wait(tid, status):
+    """Status once the user's answer is in: waiting_user goes back to the status the ticket had just before
+    its latest switch to waiting_user (in_progress when there is none). Any other status is kept."""
+    if status != "waiting_user":
+        return status
+    before, prev = None, None
+    for e in read_events():
+        if e.get("kind") != "ticket" or e.get("id") != tid or "status" not in e.get("set", {}):
+            continue
+        st = e["set"]["status"]
+        if st == ARCHIVED:   # archive + unarchive are not a switch; the wait before them goes on
+            continue
+        if st == "waiting_user" and prev not in (None, "waiting_user"):
+            before = prev
+        prev = st
+    return before or "in_progress"
+
+
+def cmd_answered(a):
+    by = who(a)
+    tickets, *_ = fold(read_events())
+    if a.id in tickets and not tickets[a.id].get("needsUser"):
+        raise Reject(f"{a.id} is not waiting on the user")
+    mark = ask_mark(tickets.get(a.id))
+
+    def check(t, ch):           # askId review P2-5: in the lock, the question seen above is still the open one
+        if t is None:
+            return              # write_ticket refuses an unknown ticket
+        if not t.get("needsUser"):
+            raise Reject(f"{a.id} is not waiting on the user")
+        if ask_mark(t) != mark:
+            raise Reject(f"{a.id} question changed: the previously read question was replaced"
+                         + (f" (askId {t['askId']})" if t.get("askId") else "") + ". Nothing written.")
+        ch["status"] = status_after_wait(a.id, t.get("status"))
+    ch = {"needsUser": False, "ask": None, "waitingSince": None}
+    if a.note is not None:
+        ch["note"] = a.note
+    out_ok(a, write_ticket(a.id, "answered", by, ch, check=check))
+
+
+def write_project(pid, op, by, ch, create=False):
+    with Locked() as lk:
+        _, _, projects, _ = fold(read_events())
+        if pid not in projects and not create:
+            raise Reject(f"unknown project '{pid}' (known: {', '.join(sorted(projects))}); "
+                         f"create it with `ticket project {pid} --name …`")
+        if pid not in projects and not ID_RE.match(pid + "-x"):
+            raise Reject(f"bad project id '{pid}'")
+        old = projects.get(pid, {})
+        ch = {k: v for k, v in ch.items() if old.get(k) != v}
+        if not ch:
+            raise Reject(f"project {pid}: nothing to change")
+        lk.append([event("project", pid, op, by, ch)])
+        render_locked()
+    _, _, projects, _ = fold(read_events())
+    return projects[pid]
+
+
+def cmd_health(a):
+    if a.health not in HEALTH:
+        raise Reject(f"health must be one of {'|'.join(HEALTH)}")
+    out_ok(a, write_project(a.project, "health", who(a), {"health": a.health, "summary": a.summary}))
+
+
+def cmd_project(a):
+    ch = {}
+    for k, attr in (("name", "name"), ("repo", "repo"), ("repoPath", "repo_path"), ("github", "github"),
+                    ("orchestrator", "orchestrator"), ("workspace", "workspace")):
+        v = getattr(a, attr)
+        if v is not None:
+            ch[k] = v or None  # "" clears the field
+    if ch.get("repoPath") and not ch["repoPath"].startswith("/"):
+        raise Reject("--repo-path must be absolute")
+    if ch.get("github") and not re.match(r"^[\w.-]+/[\w.-]+$", ch["github"]):
+        raise Reject("--github must look like owner/repo")
+    _, _, projects, _ = fold(read_events())
+    if a.id not in projects:
+        ch.setdefault("health", "ok")
+        ch.setdefault("summary", "")
+    out_ok(a, write_project(a.id, "project", who(a), ch, create=True))
+
+
+def cmd_ls(a):
+    tickets, torder, _, _ = fold(read_events())
+    arch = {i for i in torder if tickets[i].get("status") == ARCHIVED}
+    want = bool(a.archived) or a.status == ARCHIVED       # omitted unless explicitly requested
+    rows = []
+    for i in torder:
+        if (i in arch) != want:
+            continue
+        t = dict(tickets[i])
+        dep = [d for d in t.get("dependsOn", []) if d in arch]
+        if dep:
+            t["dependsOnArchived"] = dep                  # counts as not done
+        rows.append(t)
+    if a.project:
+        rows = [t for t in rows if t.get("project") == a.project]
+    if a.status:
+        rows = [t for t in rows if t.get("status") == a.status]
+    if a.mine:
+        me = who(a)
+        rows = [t for t in rows if t.get("owner") == me]
+    if a.needs_user:
+        rows = needs_user_sorted(rows)
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return
+    more = 0 if a.all else max(0, len(rows) - LS_MAX)
+    if more:
+        rows = rows[:LS_MAX]
+    for t in rows:
+        extra = ""
+        if t.get("needsUser"):
+            d = days_waiting(t)
+            q = (t.get("ask") or {}).get("question") or t.get("note", "")
+            extra = f"  [wait {d if d is not None else '?'}d] {q}"
+        if t.get("status") == ARCHIVED:
+            extra += f"  [was {t.get('archivedFrom') or '?'}]"
+        if t.get("dependsOnArchived"):
+            extra += f"  [blocked by archived: {', '.join(t['dependsOnArchived'])}]"
+        print(f"{t['id']:<28} {t.get('status', ''):<12} {t.get('owner', ''):<18} {t.get('title', '')}{extra}")
+    if more:
+        print(f"{more} more ticket(s); pass --all to show all (or filter with --project / --status)")
+    stuck = [t["id"] for t in rows if t.get("dependsOnArchived")]
+    if stuck:
+        print(f"ticket: warning: {len(stuck)} ticket(s) depend on archived tickets (treated as incomplete): {', '.join(stuck)}", file=sys.stderr)
+
+
+def cmd_show(a):
+    events = [e for e in read_events() if e.get("kind") == "ticket" and e.get("id") == a.id]
+    if not events:
+        raise Reject(f"unknown ticket '{a.id}'")
+    tickets, *_ = fold(events)
+    if a.json:
+        print(json.dumps({"state": tickets[a.id], "events": events}, ensure_ascii=False, indent=1))
+        return
+    print(json.dumps(tickets[a.id], ensure_ascii=False, indent=1))
+    print(f"\n# history ({len(events)} events)")
+    for e in events:
+        print(f"{e['at']}  {e.get('op', ''):<9} {e.get('by', '')}: {json.dumps(e.get('set', {}), ensure_ascii=False)}")
+
+
+def run(cmd, cwd=None, timeout=30):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, str(e)
+
+
+def github_of(proj):
+    if proj.get("github"):
+        return proj["github"]
+    m = re.match(r"^([\w.-]+/[\w.-]+)(\s|$)", proj.get("repo", ""))  # "owner/repo (private)", not "~/a/b"
+    return m.group(1) if m else None
+
+
+def other_repos(projects):
+    """Local repos `check` searches for a project with no repoPath (cached once per run)."""
+    if not hasattr(other_repos, "cache"):
+        dirs = [r["path"] for r in git_repos(projects or {}).values()]
+        other_repos.cache = [d for d in dict.fromkeys(dirs) if os.path.isdir(d)]
+    return other_repos.cache
+
+
+def check_sha_anywhere(val, projects):
+    """sha: evidence of a project with no local repoPath (for example ops): look in every other local repo."""
+    for d in other_repos(projects):
+        if run(["git", "-C", d, "cat-file", "-e", f"{val}^{{commit}}"])[0] == 0:
+            rc, branches = run(["git", "-C", d, "branch", "-r", "--contains", val])
+            if rc == 0 and branches:
+                return "on-remote", f"{os.path.basename(d)}: {branches.splitlines()[0].strip()}"
+            return "local-only", f"found in {d} (project has no repoPath); no remote-tracking branch contains it"
+    return "missing", "project has no repoPath, and no local repo has this commit"
+
+
+def check_one(ev, proj, offline, projects=None):
+    kind, _, val = ev.partition(":")
+    path = os.path.expanduser(proj.get("repoPath") or "")
+    gh = github_of(proj)
+    if kind == "sha":
+        if not proj.get("repoPath"):
+            return check_sha_anywhere(val, projects)
+        if not os.path.isdir(path):
+            return "no-repo", "project repoPath is not a local directory"
+        rc, _ = run(["git", "-C", path, "cat-file", "-e", f"{val}^{{commit}}"])
+        gh_exe = None if offline else gh_bin()
+        if rc != 0:
+            if gh and gh_exe:
+                rc, _ = run([gh_exe, "api", f"repos/{gh}/commits/{val}", "--jq", ".sha"])
+                if rc == 0:
+                    return "remote-only", f"not in {path}, found on github {gh}"
+            return "missing", f"not found in {path}"
+        rc, branches = run(["git", "-C", path, "branch", "-r", "--contains", val])
+        if rc == 0 and branches:
+            return "on-remote", branches.splitlines()[0].strip()
+        return "local-only", "no remote-tracking branch contains it (as of the last fetch)"
+    if kind == "pr":
+        gh_exe = None if offline else gh_bin()
+        if not gh_exe:
+            return "skipped", "--offline" if offline else "gh disabled"
+        repo, num = val.split("#")
+        rc, res = run([gh_exe, "pr", "view", num, "-R", repo, "--json", "state,mergedAt"])
+        if rc != 0:
+            return "missing", res[:120]
+        st = json.loads(res)
+        return ("merged" if st.get("mergedAt") else st.get("state", "?").lower()), st.get("mergedAt") or ""
+    if kind == "run":
+        gh_exe = None if offline else gh_bin()
+        if not gh_exe or not gh:
+            return "skipped", "--offline" if offline else ("project has no github repo" if not gh else "gh disabled")
+        rc, res = run([gh_exe, "run", "view", val, "-R", gh, "--json", "status,conclusion"])
+        if rc != 0:
+            return "missing", res[:120]
+        st = json.loads(res)
+        return (st.get("conclusion") or st.get("status") or "?"), ""
+    if kind == "path":
+        return ("exists", "") if os.path.exists(val) else ("missing", "path does not exist")
+    return "skipped", f"{kind} is not checked"
+
+
+def cmd_check(a):
+    tickets, torder, projects, _ = fold(read_events())
+    ids = a.ids or torder
+    results = []
+    for tid in ids:
+        if tid not in tickets:
+            raise Reject(f"unknown ticket '{tid}'")
+        t = tickets[tid]
+        for ev in t.get("evidence", []):
+            res, detail = check_one(ev, projects.get(t.get("project"), {}), a.offline, projects)
+            results.append({"id": tid, "status": t.get("status"), "evidence": ev, "result": res, "detail": detail})
+        for ev in t.get("evidenceUnverified", []):
+            results.append({"id": tid, "status": t.get("status"), "evidence": ev, "result": "unverified",
+                            "detail": "not looked up when done (gh could not answer); check it by hand"})
+        if t.get("status") == "done" and not t.get("evidence") and a.ids:
+            results.append({"id": tid, "status": "done", "evidence": "", "result": "no-evidence", "detail": ""})
+    bad = [r for r in results if r["result"] in ("missing", "no-repo", "no-evidence", "closed", "failure", "unverified")]
+    if a.json:
+        print(json.dumps(results, ensure_ascii=False, indent=1))
+    else:
+        for r in results:
+            print(f"{r['id']:<28} {r['evidence']:<44} {r['result']:<12} {r['detail']}")
+        print(f"\n{len(results)} evidence checked, {len(bad)} problem(s). Report only; nothing changed.")
+    sys.exit(1 if bad else 0)
+
+
+def board_mode():
+    try:
+        return json.loads(MODE.read_text(encoding="utf-8")).get("board", "shadow")
+    except (OSError, ValueError):
+        return "shadow"
+
+
+def cmd_mode(a):
+    if a.mode is None:
+        out({"board": board_mode()})
+        return
+    if a.mode not in ("live", "shadow"):
+        raise Reject("mode must be live (ticket also writes board.json) or shadow (only tasks/board.next.json)")
+    by, _ = who_privileged(a, "mode")
+    if by != LEAD:
+        raise Reject(f"only {LEAD} switches who writes board.json (you are {by})")
+    rec = {"board": a.mode, "by": by, "at": now()}
+    with Locked():
+        TASKS.mkdir(parents=True, exist_ok=True)
+        atomic_write(MODE, json.dumps(rec, ensure_ascii=False) + "\n")
+        render_locked()
+    out({**rec, "wrote": [str(BOARD_NEXT)] + ([str(BOARD_LIVE)] if a.mode == "live" else [])})
+
+
+def cmd_render(a):
+    with Locked():
+        render_locked()
+    print(f"wrote {BOARD_NEXT}{' and ' + str(BOARD_LIVE) if board_mode() == 'live' else ''} and {NEEDS_USER}")
+
+
+# ---------- import ----------
+
+def parse_inbox(path):
+    head, rows, errors = {}, [], []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^(project|updated|health|summary):\s*(.*)$", line)
+        if m:
+            head[m.group(1)] = m.group(2).strip()
+            continue
+        if not line.startswith("|") or re.match(r"^\|\s*(id\s*\||-)", line):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) != 7:
+            errors.append(f"{path.name}: expected 7 columns, got {len(cells)}: {line[:80]}")
+            continue
+        tid, title, status, deps, needs, owner, note = cells
+        if status not in STATUSES or needs not in ("yes", "no"):
+            errors.append(f"{path.name}: {tid}: bad status '{status}' or needsUser '{needs}'")
+            continue
+        t = {"id": tid, "title": title, "status": status,
+             "dependsOn": [d.strip() for d in deps.split(",") if d.strip() and d.strip() not in ("—", "-", "–")],
+             "needsUser": needs == "yes", "owner": owner, "note": note}
+        rows.append(t)
+    return head, rows, errors
+
+
+def inbox_diff(tickets, projects, inbox_dir, by, op, baseline, report, at_default):
+    """Diff inbox/*.md against the folded state; inbox wins where it differs.
+
+    tickets/projects are updated in place. A row (or header) equal to the one seen at the
+    last sync is skipped, so a later `ticket put` is not reverted by a stale inbox file.
+    -> (events, new baseline)."""
+    seen_rows = (baseline or {}).get("rows", {})
+    roles = load_roles()
+    seen_heads = (baseline or {}).get("heads", {})
+    new_base, evs, heads = {"rows": {}, "heads": {}}, [], {}
+    for path in sorted(inbox_dir.glob("*.md")):
+        head, rows, errors = parse_inbox(path)
+        report["warnings"] += errors
+        pid = head.get("project")
+        if pid not in projects:
+            report["warnings"].append(f"{path.name}: unknown project '{pid}', skipped")
+            continue
+        report["files"].append(path.name)
+        new_base["rows"][path.name] = {r["id"]: dict(r) for r in rows}
+        ts = parse_time(head.get("updated", "")) or datetime.datetime.min.astimezone()
+        if head.get("health") in HEALTH and (pid not in heads or ts >= heads[pid][0]):
+            heads[pid] = (ts, path.name, {"health": head["health"], **({"summary": head["summary"]} if head.get("summary") else {})})
+        src_at = parse_time(head.get("updated") or "")
+        src_at = src_at.isoformat() if src_at else at_default
+        for r in rows:
+            r = dict(r)
+            old = tickets.get(r["id"])
+            if old and old.get("status") == ARCHIVED:   # before the baseline skip; warns every sync
+                report["warnings"].append(f"{path.name}: {r['id']} is archived; skipped row (unarchive via lead or "
+                                          f"{LEAD}: {unarchive_cmd(r['id'])})")
+                continue
+            if seen_rows.get(path.name, {}).get(r["id"]) == r:
+                continue
+            tid = r.pop("id")
+            if old and old.get("project") != pid:
+                report["warnings"].append(f"{path.name}: {tid} belongs to project {old.get('project')}, skipped")
+                continue
+            st = {**r, "project": pid}
+            if not st["note"]:
+                st["note"] = None
+            ch = {k: v for k, v in st.items() if (old or {}).get(k) != v and not (v is None and k not in (old or {}))}
+            if st["needsUser"] and not (old or {}).get("needsUser"):
+                ch["ask"] = {"question": r["note"] or r["title"], "options": [], "rec": None}
+                ch["waitingSince"] = src_at
+            elif st["needsUser"] and "note" in ch and r["note"]:
+                ch["ask"] = {"question": r["note"], "options": [], "rec": None}
+            if not st["needsUser"] and (old or {}).get("needsUser"):
+                ch["ask"], ch["waitingSince"] = None, None
+            if op == "sync" and old and "owner" in ch and lead_of(old, roles):
+                # r3 (P1-2): an inbox row cannot move a ticket that has a lead (that could drop the lead)
+                report["warnings"].append(f"{path.name}: {tid}: owner is not taken from an inbox on a ticket "
+                                          f"with lead {lead_of(old, roles)}; use `ticket put {tid} --owner …`")
+                del ch["owner"]
+            if ch.get("status") == "done" and op == "sync":
+                # r2 (P1-3): an inbox row cannot close a ticket (no proved author, no evidence or lead checks)
+                report["warnings"].append(f"{path.name}: {tid}: status done is not taken from an inbox; "
+                                          f"close it with `ticket put {tid} --status done`")
+                if old:
+                    del ch["status"]
+                else:
+                    ch["status"] = "review"
+            with_ask_id(old, ch)              # send-redesign: an inbox row can open or change a question too
+            if not ch:
+                continue
+            (report["changed"] if old else report["added"]).append(tid)
+            merged = {**(old or {}), **ch}
+            tickets[tid] = {k: v for k, v in merged.items() if v is not None}
+            evs.append(event("ticket", tid, op, by, ch, src=f"inbox/{path.name}"))
+    for pid, (_, name, ch) in sorted(heads.items()):
+        new_base["heads"][name] = ch
+        if seen_heads.get(name) == ch:
+            continue
+        diff = {k: v for k, v in ch.items() if projects[pid].get(k) != v}
+        if diff:
+            report["projectHeaders"].append(f"{pid} ← {name}")
+            projects[pid].update(diff)
+            evs.append(event("project", pid, op, by, diff, src=f"inbox/{name}"))
+    drop_unknown_deps(evs, tickets, report["warnings"])
+    for tid, t in tickets.items():
+        for d in t.get("dependsOn", []):
+            if d not in tickets:
+                report["warnings"].append(f"{tid}: dependsOn unknown ticket '{d}' (written before this check)")
+        if t.get("needsUser") and t.get("status") in ("done", "backlog"):
+            report["warnings"].append(f"{tid}: needsUser yes on a {t['status']} ticket (kept as the inbox says)")
+    return evs, new_base
+
+
+def drop_unknown_deps(evs, tickets, warnings):
+    """checked on the ids once every row is merged; an unknown or own id is not written,
+    so a dependsOn on the board always names a ticket (or an archived one; `ls --archived --json` tells which)."""
+    for e in evs:
+        deps = e["set"].get("dependsOn") if e["kind"] == "ticket" else None
+        if not deps:
+            continue
+        drop = [d for d in deps if d not in tickets or d == e["id"]]
+        if drop:
+            e["set"]["dependsOn"] = [d for d in deps if d not in drop]
+            tickets[e["id"]]["dependsOn"] = e["set"]["dependsOn"]
+            warnings.append(f"{e['id']}: dropped invalid dependsOn {', '.join(drop)} (self or missing ticket)")
+
+
+def new_inbox_report():
+    return {"files": [], "changed": [], "added": [], "projectHeaders": [], "warnings": []}
+
+
+def flags_of(tickets):
+    return {tid: [bool(t.get("needsUser")), t.get("status") == "blocked"] for tid, t in tickets.items()}
+
+
+def notify_keys(report, tickets, prev_flags):
+    """needsUserNew/blockedNew/errors delta summary returned by sync-inbox.
+    Compared with the flags at the last sync, so `ticket put/ask` changes count as well as inbox ones.
+    No flags yet (first sync): nothing is new."""
+    report["needsUserNew"], report["blockedNew"] = [], []
+    report["errors"] = report["warnings"]
+    if prev_flags is None:
+        return
+    for tid, (needs, blocked) in flags_of(tickets).items():
+        old_needs, old_blocked = prev_flags.get(tid, [False, False])
+        if needs and not old_needs:
+            report["needsUserNew"].append(f"{tid}: {tickets[tid].get('title', '')}")
+        if blocked and not old_blocked:
+            report["blockedNew"].append(f"{tid}: {tickets[tid].get('title', '')}")
+
+
+def cmd_import(a):
+    by = getattr(a, "by", None) or "ticket-import"
+    board_path = pathlib.Path(a.board or HOME / "board.json")
+    inbox_dir = pathlib.Path(a.inbox or HOME / "inbox")
+    board = json.loads(board_path.read_text(encoding="utf-8"))
+    inbox_report = new_inbox_report()
+    report = {"board": str(board_path), "projects": 0, "tickets": 0,
+              "fromBoard": len(board["tickets"]), "fromInbox": inbox_report}
+    arch = sorted(str(t.get("id")) for t in board["tickets"] if t.get("status") not in STATUSES)
+    if arch:                    # archived or unknown status skips archive rules
+        raise Reject(f"{board_path}: unsupported ticket status (must be {'|'.join(STATUSES)}): {', '.join(arch)}. Nothing written.")
+    ids = [t.get("id") for t in board["tickets"]]
+    dup = sorted({str(i) for i in ids if ids.count(i) > 1})
+    if dup:
+        raise Reject(f"{board_path}: duplicate ticket IDs: {', '.join(dup)}. Fix board.json first; nothing written.")
+    with Locked() as lk:
+        if read_events():
+            raise Reject(f"{STORE} is not empty; import only seeds an empty store")
+        evs, at_board = [], board.get("asOf") or now()
+        projects = {}
+        for p in board["projects"]:
+            st = {k: p.get(k) for k in PROJECT_KEYS if k != "id"}
+            gh = github_of(p)
+            if gh:
+                st["github"] = gh
+            guess = IMPORT_REPO_PATHS.get(p["id"])
+            if guess and os.path.isdir(os.path.expanduser(guess)):
+                st["repoPath"] = os.path.expanduser(guess)
+            projects[p["id"]] = st
+            evs.append(event("project", p["id"], "import", by, st, src="board.json"))
+        tickets = {}
+        for t in board["tickets"]:
+            st = {k: t[k] for k in ("title", "status", "dependsOn", "needsUser", "owner", "note", "project") if k in t}
+            if st.get("needsUser"):
+                st["ask"] = {"question": t.get("note") or t["title"], "options": [], "rec": None}
+                st["waitingSince"] = at_board
+                st["askId"] = new_ask_id()
+            tickets[t["id"]] = st
+            evs.append(event("ticket", t["id"], "import", by, st, src="board.json"))
+        more, base = inbox_diff(tickets, projects, inbox_dir, by, "import", None, inbox_report, at_board)
+        evs += more
+        drop_unknown_deps(evs, tickets, inbox_report["warnings"])
+        report["warnings"] = inbox_report.pop("warnings")
+        lk.append(evs)
+        base["flags"] = flags_of(tickets)
+        atomic_write(SYNC_STATE, json.dumps(base, ensure_ascii=False, indent=1) + "\n")
+        report["projects"], report["tickets"], report["events"] = len(projects), len(tickets), len(evs)
+        render_locked()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+def cmd_sync_inbox(a):
+    by = a.by or "ticket-sync-inbox"
+    inbox_dir = pathlib.Path(a.inbox or HOME / "inbox")
+    report = new_inbox_report()
+    with Locked() as lk:
+        events = read_events()
+        if not events:
+            raise Reject(f"{STORE} is empty; run `ticket import` first")
+        tickets, _, projects, _ = fold(events)
+        baseline = json.loads(SYNC_STATE.read_text(encoding="utf-8")) if SYNC_STATE.exists() else None
+        evs, base = inbox_diff(tickets, projects, inbox_dir, by, "sync", baseline, report, now())
+        notify_keys(report, tickets, (baseline or {}).get("flags"))
+        base["flags"] = flags_of(tickets)
+        report["events"], report["dryRun"] = len(evs), bool(a.dry_run)
+        if not a.dry_run:
+            if evs:
+                lk.append(evs)
+            render_locked()  # always: refreshes the day counts in needs-user.md
+            if base != baseline:
+                atomic_write(SYNC_STATE, json.dumps(base, ensure_ascii=False, indent=1) + "\n")
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+# ---------- pages: decision pack and daily delivery list ----------
+
+def day_of(t):
+    """Local date of time t; a day runs 04:00–04:00."""
+    return (t - datetime.timedelta(hours=4)).date()
+
+
+def slot_of(t):
+    return "morning" if 4 <= t.hour < 12 else "afternoon" if 12 <= t.hour < 18 else "evening"
+
+
+def write_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, text)
+
+
+PAGE_CSS = """
+:root{--bg:#f4f5f3;--panel:#fff;--fg:#1b211e;--muted:#5c6762;--line:#d8ddda;--accent:#1f5f92;--accent-soft:#e4edf6;
+--ok:#2e7a4e;--ok-soft:#e3f1e8;--warn:#9a5d0c;--warn-soft:#f8ecd8;--bad:#a8322b;--bad-soft:#f8e3e1;
+--body:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",Roboto,sans-serif;
+--mono:ui-monospace,"SF Mono",Menlo,monospace}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121614;--panel:#1a201d;--fg:#e3eae6;
+--muted:#98a49f;--line:#2e3834;--accent:#86b9e6;--accent-soft:#1c2b39;--ok:#7dc89b;--ok-soft:#183026;
+--warn:#e3b260;--warn-soft:#33281a;--bad:#ef8f86;--bad-soft:#3a1f1d;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121614;--panel:#1a201d;--fg:#e3eae6;--muted:#98a49f;--line:#2e3834;--accent:#86b9e6;
+--accent-soft:#1c2b39;--ok:#7dc89b;--ok-soft:#183026;--warn:#e3b260;--warn-soft:#33281a;--bad:#ef8f86;
+--bad-soft:#3a1f1d;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:var(--body);font-size:15px;line-height:1.65;
+overflow-wrap:anywhere}
+.wrap{max-width:860px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:clamp(24px,5vw,32px);line-height:1.25;margin:0}
+h2{font-size:19px;margin:32px 0 4px}
+h3{font-size:16px;margin:0}
+.sub,.muted{color:var(--muted)}
+.sub{margin:6px 0 0}
+.stats{display:flex;flex-wrap:wrap;gap:12px 28px;margin:20px 0 4px}
+.stat b{display:block;font-family:var(--mono);font-size:26px;font-variant-numeric:tabular-nums;line-height:1.2}
+.stat span{color:var(--muted);font-size:13px}
+.how{background:var(--accent-soft);border-radius:6px;padding:10px 14px;margin:16px 0 0;font-size:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px;margin:12px 0;
+display:grid;grid-template-columns:40px minmax(0,1fr);gap:4px 12px}
+.card .num{font-family:var(--mono);font-weight:700;font-size:22px;color:var(--accent);line-height:1.2}
+.card.urgent{border-color:var(--bad)}
+.card p{margin:6px 0 0}
+.lab{color:var(--muted);font-size:13px;margin-right:4px}
+.chip{display:inline-block;font-size:12px;line-height:1.6;padding:0 8px;border-radius:999px;background:var(--accent-soft);
+color:var(--accent);margin-left:6px;white-space:nowrap;vertical-align:1px}
+.chip.new{background:var(--ok-soft);color:var(--ok)}
+.chip.urgent,.chip.bad{background:var(--bad-soft);color:var(--bad)}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.ctx{border-left:3px solid var(--line);padding-left:10px}
+.missing{color:var(--warn)}
+ul.opts{margin:6px 0 0;padding-left:0;list-style:none}
+ul.opts li{margin:4px 0;padding:6px 10px;border:1px solid var(--line);border-radius:6px}
+ul.opts li.rec{border-color:var(--ok);background:var(--ok-soft)}
+ul.opts b{font-family:var(--mono);margin-right:6px}
+.meta{font-size:13px;color:var(--muted)}
+.reply code{font-family:var(--mono);background:var(--accent-soft);color:var(--accent);padding:1px 6px;border-radius:4px}
+.proj-head{margin:0 0 4px;color:var(--muted)}
+.tbl{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;min-width:600px}
+table td,table th{overflow-wrap:break-word}
+th{text-align:left;font-weight:500;color:var(--muted);font-size:12px;border-bottom:1px solid var(--line);padding:6px 8px}
+td{border-bottom:1px solid var(--line);padding:7px 8px;vertical-align:top}
+td.ev{min-width:12em;max-width:22em}
+td.nw{white-space:nowrap;overflow-wrap:normal}
+.mono{font-family:var(--mono);font-size:12.5px}
+a{color:var(--accent);word-break:break-word}
+.repo{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:12px 0}
+.repo summary{cursor:pointer}
+ul.commits{list-style:none;margin:8px 0 0;padding:0}
+ul.commits li{display:grid;grid-template-columns:72px 48px minmax(0,1fr);gap:8px;padding:3px 0;
+border-top:1px dashed var(--line);font-size:14px}
+@media (max-width:520px){ul.commits li{grid-template-columns:64px minmax(0,1fr)}ul.commits li .t{display:none}}
+nav.days{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0 0}
+nav.days a{font-family:var(--mono);font-size:13px;padding:2px 10px;border:1px solid var(--line);border-radius:999px;
+text-decoration:none;background:var(--panel)}
+details.day{margin-top:28px;border-top:1px solid var(--line);padding-top:8px}
+details.day>summary{cursor:pointer;font-size:19px;font-weight:600}
+"""
+
+
+GLASS_DIR = HOME / "design"
+
+
+def apply_skin(doc, skin):
+    """Optional skin helper ($HERDR_HARNESS_HOME/design/html_skin.py); unskinned if missing."""
+    try:
+        sys.path.insert(0, str(GLASS_DIR))
+        import html_skin
+        return html_skin.apply(doc, skin)
+    except (ImportError, OSError, ValueError):
+        return doc
+    finally:
+        if str(GLASS_DIR) in sys.path:
+            sys.path.remove(str(GLASS_DIR))
+
+
+def page(title, body, script="", skin="daily"):
+    return apply_skin(f'<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
+                      f'<meta name="viewport" content="width=device-width, initial-scale=1">'
+                      f"<title>{html.escape(title)}</title><style>{PAGE_CSS}</style></head>\n"
+                      f'<body><div class="wrap">\n{body}\n</div>{script}</body></html>\n', skin)
+
+
+def link_html(l):
+    e = html.escape(l)
+    if l.startswith(("http://", "https://")):
+        return f'<a href="{e}">{e}</a>'
+    m = re.match(r"^pr:([\w.-]+/[\w.-]+)#(\d+)$", l)
+    if m:
+        return f'<a href="https://github.com/{m.group(1)}/pull/{m.group(2)}">{e}</a>'
+    return f'<span class="mono">{e}</span>'
+
+
+# ----- decisions -----
+
+def fingerprint(t):
+    keys = {k: t.get(k) for k in ("ask", "waitingSince", "title", "note")}
+    return hashlib.sha1(json.dumps(keys, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:12]
+
+
+QUESTION_MAX = 300
+STALE_REVIEW_DAYS = 2
+OVERDUE_DAYS = 3          # asks waiting this long go first, with their cost of not deciding
+OVERDUE = "__overdue__"   # pseudo project for that first group
+EXPIRES_DAYS = 14         # an ask expires this long after waitingSince unless --expires says otherwise
+EXPIRED = "__expired__"   # pseudo project, shown before OVERDUE
+NOTE_MAX = 200
+
+
+def _pr_scan_bin():
+    val = (os.environ.get("TICKET_PR_SCAN") or "").strip()
+    if not val:
+        return None
+    expanded = os.path.expanduser(val)
+    if os.path.sep in expanded:
+        return expanded if (os.path.isfile(expanded) and os.access(expanded, os.X_OK)) else None
+    return shutil.which(expanded)
+
+
+def stale_reviews(events, tickets, ref):
+    """Tickets still in review for more than STALE_REVIEW_DAYS, counted from the last event that moved
+    status to review (a re-put of review does not reset the clock). Oldest first."""
+    since, status = {}, {}
+    for e in events:
+        st = e.get("set", {}).get("status")
+        if e.get("kind") != "ticket" or st is None:
+            continue
+        if st == "review" and status.get(e.get("id")) != "review":
+            since[e.get("id")] = parse_time(e.get("at") or "")
+        status[e.get("id")] = st
+    rows = []
+    for tid, t in tickets.items():
+        start = since.get(tid)
+        if t.get("status") != "review" or not start or (ref - start).days <= STALE_REVIEW_DAYS:
+            continue
+        note = t.get("note") or ""
+        rows.append({"id": tid, "owner": t.get("owner", ""), "days": (ref - start).days, "project": t.get("project"),
+                     "title": t.get("title", ""), "since": start.isoformat(timespec="seconds"),
+                     "note": note[:NOTE_MAX] + "…" if len(note) > NOTE_MAX else note})
+    rows.sort(key=lambda r: (r["since"], r["id"]))
+    return rows
+
+
+def pr_scan_new():
+    """New external PRs via TICKET_PR_SCAN (when set and executable). Returns (prs, warning or None)."""
+    scanner = _pr_scan_bin()
+    if not scanner:
+        return [], None
+    cmd = [scanner, "--json", "--state", str(HOME / "state/pr-scan.json")]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        return None, f"{type(ex).__name__}: {ex}"
+    if p.returncode:
+        return None, (p.stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1]
+    try:
+        r = json.loads(p.stdout)
+        prs, errors = r["new"], r.get("errors") or []
+    except (ValueError, KeyError, TypeError):
+        return None, "invalid output format"
+    if not isinstance(prs, list):
+        return None, "invalid output format"
+    return prs, "; ".join(f"{e.get('repo')}: {e.get('error')}" for e in errors) or None
+
+
+def expires_at(t):
+    """The ask's expiry: ask.expiresAt, else waitingSince + EXPIRES_DAYS."""
+    exp = parse_time((t.get("ask") or {}).get("expiresAt") or "")
+    if exp:
+        return exp
+    since = parse_time(t.get("waitingSince") or "")
+    return since + datetime.timedelta(days=EXPIRES_DAYS) if since else None
+
+
+def is_expired(t, ref):
+    exp = expires_at(t)
+    return exp is not None and ref >= exp
+
+
+def ask_parts(t):
+    """(question, context). An old ask without context may carry one inline after 'Context:'."""
+    ask = t.get("ask") or {}
+    q, ctx = ask.get("question") or t.get("note") or t.get("title", ""), ask.get("context")
+    if not ctx:
+        m = re.search(r"[.;,\s]*Context:\s*", q, re.I)
+        if m and q[m.end():].strip():
+            q, ctx = q[:m.start()].strip(), q[m.end():].strip()
+    return q, ctx
+
+
+def decision_card(t, n, new):
+    ask = t.get("ask") or {}
+    question, context = ask_parts(t)
+    if len(question) > QUESTION_MAX:
+        question = question[:QUESTION_MAX] + f"... (full: ticket show {t['id']})"
+    opts = [(o.get("key"), o.get("text", "")) if isinstance(o, dict) else (None, o) for o in ask.get("options") or []]
+    keys = [k for k, _ in opts if k]
+    rec = ask.get("rec")
+    example = f"{n}: {rec if rec in keys else keys[0]}" if keys else f"{n}: accept recommended" if rec else f"{n}: <your answer>"
+    d = days_waiting(t, now())
+    return {"n": n, "id": t["id"], "project": t.get("project"), "title": t.get("title", ""),
+            "question": question, "context": context,
+            "options": opts, "rec": rec, "recWhy": ask.get("recWhy"), "urgent": bool(ask.get("urgent")),
+            "why": ask.get("why"), "terms": ask.get("terms") or [],
+            "links": ask.get("links") or [], "owner": t.get("owner", ""), "new": new, "example": example,
+            "days": None if d is None else f">={d}" if t.get("waitingSinceEstimated") else str(d),
+            "overdue": d is not None and d >= OVERDUE_DAYS,
+            "expired": is_expired(t, parse_time(now())), "default": ask.get("default"),
+            "defaultText": dict((k, v) for k, v in opts if k).get(ask.get("default")),
+            "expiresAt": (expires_at(t) or "") and expires_at(t).isoformat(timespec="seconds")}
+
+
+def decisions_md(meta, groups, rest, projects):
+    L = [f"# Decision Pack {meta['date']} {meta['slot']}", "",
+         f"Generated by `ticket decisions` ({meta['at']}). New {meta['new']} | Pending {meta['pending']} | "
+         f"Missing context {meta['missingContext']} | Urgent {meta['urgent']}", "",
+         "How to reply: one item per line as `# : choice` (e.g., `1: A`), optionally with a note. Or reply `accept recommended`.",
+         f"{LEAD} records answers with `ticket answer <id> \"<your words>\" --choice <choice>` and notifies the owner.", ""]
+    if not groups and not rest:
+        L += ["No pending questions.", ""]
+    for pid, cards in groups:
+        p = projects.get(pid, {})
+        if pid == EXPIRED:
+            L += [f"## Expired ({LEAD} triages first)",
+                  f"Expiry triggers no automatic execution. {LEAD}: apply default (`ticket answer <id> "
+                  f"\"Expired; using default X\" --choice X`) or close, and note one line in daily summary.", ""]
+        elif pid == OVERDUE:
+            L += [f"## Waiting over {OVERDUE_DAYS} days (decide first)", "Each item includes the cost of delaying.", ""]
+        else:
+            L += [f"## {p.get('name') or pid} ({pid})",
+                  f"Health ({p.get('health', '?')}): {p.get('summary') or '(no summary)'}", ""]
+        for c in cards:
+            tags = ("[URGENT] " if c["urgent"] else "") + ("[NEW] " if c["new"] else "")
+            L += [f"### {c['n']}. {c['title']} {tags}".rstrip(), f"- Question: {c['question']}",
+                  f"- Context: {c['context']}" if c["context"] else "- ! Missing context: owner did not provide context; ask owner or review recommendation."]
+            if c["why"] or c["overdue"]:
+                L.append(f"- {'Cost of delaying' if c['overdue'] else 'Why decide now'}: {c['why'] or '(not provided)'}")
+            if c["terms"]:
+                L.append("- Terms: " + "; ".join(f"{t['term']}: {t['plain']}" for t in c["terms"]))
+            if c["options"]:
+                L.append("- Options:")
+                L += [f"  - {k} — {txt}" if k else f"  - {txt}" for k, txt in c["options"]]
+            if c["rec"]:
+                L.append(f"- Recommended: {c['rec']}" + (f". Reason: {c['recWhy']}" if c["recWhy"] else ""))
+            if c["expired"]:
+                L.append(f"- Expired ({c['expiresAt'][:10]}): " + (f"Default: {c['default']}" + (f" — {c['defaultText']}"
+                         if c["defaultText"] else "") if c["default"] else "no default set (ask owner or close)"))
+            L.append(f"- Waiting {c['days'] if c['days'] is not None else '?'} d | owner {c['owner']} | ticket {c['id']}")
+            if c["links"]:
+                L.append("- Links: " + ", ".join(c["links"]))
+            L += [f"- Reply example: `{c['example']}`", ""]
+    if rest:
+        L += ["## Still Pending (listed previously, unanswered)", "",
+              "| # | Project | Ticket | Question | Waiting (d) | Reply example |", "|---|---|---|---|---|---|"]
+        cell = lambda s: str(s or "").replace("|", "/").replace("\n", " ")
+        L += [f"| {c['n']} | {c['project']} | {c['id']} | {cell(c['question'])} | {c['days'] or '?'} | `{c['example']}` |"
+              for c in rest]
+        L.append("")
+    if meta["numbers"]:
+        L += ["## Number Index", "", "| # | Ticket |", "|---|---|"] + [f"| {n} | {tid} |" for n, tid in meta["numbers"].items()]
+        L.append("")
+    cell = lambda s: str(s or "").replace("|", "/").replace("\n", " ")
+    L += [f"## In Review Over {STALE_REVIEW_DAYS} Days", ""]
+    if meta["stale"]:
+        L += ["| Ticket | Owner | Days in review | Last note |", "|---|---|---|---|"]
+        L += [f"| {s['id']} | {s['owner']} | {s['days']} | {cell(s['note'])} |" for s in meta["stale"]]
+    else:
+        L.append(f"No tickets in review for more than {STALE_REVIEW_DAYS} days.")
+    if meta.get("prEnabled"):
+        L += ["", "## New External PRs", ""]
+        if meta["prs"] is None:
+            L.append(f"! PR scan failed: {meta['prWarning']}")
+        else:
+            L += [f"- {pr.get('repo')}#{pr.get('number')} {cell(pr.get('title'))} ({pr.get('author')}) {pr.get('url')}"
+                  for pr in meta["prs"]] or ["No new external PRs."]
+            if meta["prWarning"]:
+                L.append(f"! PR scan partial failure: {meta['prWarning']}")
+    return "\n".join(L) + "\n"
+
+
+def decisions_html(meta, groups, rest, projects):
+    e = html.escape
+    o = [f"<h1>Decision Pack {e(meta['date'])} {e(meta['slot'])}</h1>",
+         f'<p class="sub">Generated by ticket decisions ({e(meta["at"])}).</p>',
+         '<div class="stats">' + "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for k, v in (
+             ("New", meta["new"]), ("Pending", meta["pending"]), ("Missing context", meta["missingContext"]),
+             ("Urgent", meta["urgent"]))) + "</div>",
+         '<p class="how">How to reply: one item per line as <b>1: A</b> (optional note), or reply <b>accept recommended</b>.</p>']
+    if not groups and not rest:
+        o.append('<p class="muted">No pending questions.</p>')
+    for pid, cards in groups:
+        p = projects.get(pid, {})
+        if pid == EXPIRED:
+            o.append(f'<h2>Expired ({e(LEAD)} triages first)</h2><p class="proj-head">Expiry triggers no automatic execution. '
+                     f'{e(LEAD)} applies the default or closes the ticket, and notes one line in the daily summary.</p>')
+        elif pid == OVERDUE:
+            o.append(f'<h2>Waiting over {OVERDUE_DAYS} days (decide first)</h2><p class="proj-head">Includes the cost of delaying.</p>')
+        else:
+            o.append(f"<h2>{e(p.get('name') or pid)} <span class=\"chip\">{e(pid)}</span></h2>"
+                     f'<p class="proj-head">Health ({e(p.get("health", "?"))}): {e(p.get("summary") or "(no summary)")}</p>')
+        for c in cards:
+            chips = ('<span class="chip urgent">URGENT</span>' if c["urgent"] else "") + \
+                    ('<span class="chip new">NEW</span>' if c["new"] else "")
+            o.append(f'<div class="card{" urgent" if c["urgent"] else ""}" id="q{c["n"]}"><div class="num">{c["n"]}</div>'
+                     f"<div><h3>{e(c['title'])}{chips}</h3><p><b>{e(c['question'])}</b></p>")
+            o.append(f'<p class="ctx">{e(c["context"])}</p>' if c["context"] else
+                     '<p class="ctx missing">Missing context: owner did not provide background.</p>')
+            if c["why"] or c["overdue"]:
+                o.append(f'<p><span class="lab">{"Cost of delaying" if c["overdue"] else "Why decide now"}</span>'
+                         f'{e(c["why"] or "(not provided)")}</p>')
+            if c["terms"]:
+                o.append('<p><span class="lab">Terms</span>' + "; ".join(
+                    f"<b>{e(t['term'])}</b>: {e(t['plain'])}" for t in c["terms"]) + "</p>")
+            if c["options"]:
+                o.append('<ul class="opts">' + "".join(
+                    f'<li class="{"rec" if k and k == c["rec"] else ""}">' + (f"<b>{e(k)}</b>" if k else "") + f"{e(txt)}</li>"
+                    for k, txt in c["options"]) + "</ul>")
+            if c["rec"]:
+                o.append(f"<p><span class=\"lab\">Recommended</span><b>{e(c['rec'])}</b>" +
+                         (f": {e(c['recWhy'])}" if c["recWhy"] else "") + "</p>")
+            if c["links"]:
+                o.append('<p><span class="lab">Links</span>' + ", ".join(link_html(l) for l in c["links"]) + "</p>")
+            if c["expired"]:
+                o.append(f'<p><span class="lab">Expired</span>{e(c["expiresAt"][:10])}: ' + (
+                    f'Default <b>{e(c["default"])}</b>' + (f': {e(c["defaultText"])}' if c["defaultText"] else "")
+                    if c["default"] else "no default set (ask owner or close)") + "</p>")
+            o.append(f'<p class="meta">Waiting {e(c["days"] if c["days"] is not None else "?")} d | owner {e(c["owner"])} | '
+                     f'ticket <span class="mono">{e(c["id"])}</span></p>'
+                     f'<p class="reply"><span class="lab">Reply example</span><code>{e(c["example"])}</code></p></div></div>')
+    if rest:
+        o.append('<h2>Still Pending (listed previously, unanswered)</h2><div class="tbl"><table><thead><tr><th>#</th><th>Project</th><th>Question</th>'
+                 '<th>Waiting</th><th>Reply example</th></tr></thead><tbody>')
+        o += [f'<tr><td class="mono">{c["n"]}</td><td>{e(c["project"] or "")}</td><td>{e(c["question"])} '
+              f'<span class="muted mono">{e(c["id"])}</span></td><td>{e(c["days"] or "?")}d</td>'
+              f'<td class="mono">{e(c["example"])}</td></tr>' for c in rest]
+        o.append("</tbody></table></div>")
+    o.append(f"<h2>In Review Over {STALE_REVIEW_DAYS} Days</h2>")
+    if meta["stale"]:
+        o.append('<div class="tbl"><table><thead><tr><th>Ticket</th><th>Owner</th><th>Days in review</th><th>Last note</th>'
+                 '</tr></thead><tbody>')
+        o += [f'<tr><td class="mono">{e(s["id"])}</td><td>{e(s["owner"])}</td><td>{s["days"]}</td><td>{e(s["note"])}</td></tr>'
+              for s in meta["stale"]]
+        o.append("</tbody></table></div>")
+    else:
+        o.append(f'<p class="muted">No tickets in review for more than {STALE_REVIEW_DAYS} days.</p>')
+    if meta.get("prEnabled"):
+        o.append("<h2>New External PRs</h2>")
+        if meta["prs"] is None:
+            o.append(f'<p class="ctx missing">! PR scan failed: {e(meta["prWarning"])}</p>')
+        else:
+            o.append("<ul>" + "".join(
+                f'<li>{link_html(str(pr.get("url") or ""))} <b>{e(str(pr.get("repo")))}#{e(str(pr.get("number")))}</b> '
+                f'{e(str(pr.get("title") or ""))} ({e(str(pr.get("author") or ""))})</li>' for pr in meta["prs"]) + "</ul>"
+                     if meta["prs"] else '<p class="muted">No new external PRs.</p>')
+            if meta["prWarning"]:
+                o.append(f'<p class="ctx missing">! PR scan partial failure: {e(meta["prWarning"])}</p>')
+    return page(f"Decision Pack {meta['date']} {meta['slot']}", "\n".join(o), skin="decisions")
+
+
+def cmd_decisions(a):
+    events = read_events()
+    tickets, torder, projects, porder = fold(events)
+    t_now = parse_time(now())
+    date, slot = day_of(t_now).isoformat(), a.slot or slot_of(t_now)
+    last_path = DECISIONS / ".last.json"
+    try:
+        last = json.loads(last_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        last = {}
+    seen = last.get("fingerprints") or {}
+    waiting = needs_user_sorted(tickets[i] for i in torder)
+    fps = {t["id"]: fingerprint(t) for t in waiting}
+    new_ids = {tid for tid, fp in fps.items() if seen.get(tid) != fp}
+    pindex = {p: i for i, p in enumerate(porder)}
+
+    def grouped(ts):
+        by = {}
+        for t in ts:
+            d = days_waiting(t, now())
+            g = EXPIRED if is_expired(t, t_now) else OVERDUE if d is not None and d >= OVERDUE_DAYS else t.get("project")
+            by.setdefault(g, []).append(t)
+        for lst in by.values():
+            lst.sort(key=lambda t: not (t.get("ask") or {}).get("urgent"))  # stable: oldest first stays
+        return sorted(by.items(), key=lambda kv: (kv[0] != EXPIRED, kv[0] != OVERDUE,
+                                                  not any((t.get("ask") or {}).get("urgent") for t in kv[1]),
+                                                  pindex.get(kv[0], 1e9)))
+
+    shown = [t for t in waiting if t["id"] in new_ids] if a.since_last else waiting
+    later = [t for t in waiting if t["id"] not in new_ids] if a.since_last else []
+    n, groups, rest = 0, [], []
+    for pid, ts in grouped(shown):
+        cards = []
+        for t in ts:
+            n += 1
+            cards.append(decision_card(t, n, t["id"] in new_ids))
+        groups.append((pid, cards))
+    for _, ts in grouped(later):
+        for t in ts:
+            n += 1
+            rest.append(decision_card(t, n, False))
+    allc = [c for _, cs in groups for c in cs] + rest
+    meta = {"date": date, "slot": slot, "at": now(), "new": len(new_ids), "pending": len(waiting),
+            "missingContext": sum(1 for t in waiting if not ask_parts(t)[1]),
+            "urgent": sum(1 for t in waiting if (t.get("ask") or {}).get("urgent")),
+            "cards": sum(len(cs) for _, cs in groups), "numbers": {str(c["n"]): c["id"] for c in allc},
+            "stale": stale_reviews(events, tickets, t_now),
+            "expired": [t["id"] for t in waiting if is_expired(t, t_now)]}
+    meta["prEnabled"] = bool(_pr_scan_bin())
+    meta["prs"], meta["prWarning"] = pr_scan_new()
+    md_path, html_path = DECISIONS / f"{date}-{slot}.md", DECISIONS / f"{date}-{slot}.html"
+    write_text(md_path, decisions_md(meta, groups, rest, projects))
+    write_text(html_path, decisions_html(meta, groups, rest, projects))
+    write_text(last_path, json.dumps({"at": meta["at"], "date": date, "slot": slot, "md": str(md_path),
+                                      "numbers": meta["numbers"], "fingerprints": fps},
+                                     ensure_ascii=False, indent=1) + "\n")
+    out({"md": str(md_path), "html": str(html_path), **{k: meta[k] for k in
+         ("new", "pending", "missingContext", "urgent", "cards", "numbers", "expired")},
+         "staleReview": meta["stale"][:10], "staleReviewCount": len(meta["stale"]), "newExternalPRs": None if meta["prs"] is None else len(meta["prs"])})
+
+
+# ----- daily -----
+
+def git_repos(projects):
+    """{git common dir: {"path", "name", "project"}} for repos under TICKET_GIT_ROOTS plus project repoPaths.
+    Linked worktrees share the common dir, so each repo is read once (`log --all` covers worktree branches)."""
+    roots = os.environ.get("TICKET_GIT_ROOTS")
+    dirs = [pathlib.Path(r) for r in roots.split(os.pathsep)] if roots else [pathlib.Path.home() / "Documents/GitHub"]
+    cands = []
+    for d in dirs:
+        if d.is_dir():
+            cands += sorted(c for c in d.iterdir() if (c / ".git").exists())
+    by_path = {}
+    for pid, p in projects.items():
+        if p.get("repoPath"):
+            rp = pathlib.Path(os.path.expanduser(p["repoPath"]))
+            cands.append(rp)
+            by_path.setdefault(str(rp), pid)
+    repos = {}
+    for c in cands:
+        rc, common = run(["git", "-C", str(c), "rev-parse", "--path-format=absolute", "--git-common-dir"])
+        if rc != 0 or not common:
+            continue
+        key = os.path.realpath(common)
+        path = pathlib.Path(key).parent if key.endswith("/.git") else c
+        r = repos.setdefault(key, {"path": str(path), "name": path.name, "project": None})
+        r["project"] = r["project"] or by_path.get(str(c))
+    return repos
+
+
+def in_window(s, start, end):
+    t = parse_time(s or "")
+    return bool(t and start <= t < end)
+
+
+def day_data(date, offline):
+    events = read_events()
+    tickets, torder, projects, _ = fold(events)
+    tz = parse_time(now()).tzinfo
+    start = datetime.datetime.combine(datetime.date.fromisoformat(date), datetime.time(4), tz)
+    end = start + datetime.timedelta(days=1)
+    state, delivered, waiting_new, answered = {}, {}, [], []
+    for ev in events:
+        if ev.get("kind") != "ticket":
+            continue
+        tid = ev["id"]
+        old = dict(state.get(tid, {}))
+        st = state.setdefault(tid, {"id": tid})
+        for k, v in ev.get("set", {}).items():
+            if v is None:
+                st.pop(k, None)
+            else:
+                st[k] = v
+        if ev.get("op") == "import" or not in_window(ev.get("at"), start, end):
+            continue
+        row = {"id": tid, "title": st.get("title", ""), "project": st.get("project"), "owner": st.get("owner", ""),
+               "at": ev.get("at"), "by": ev.get("by")}
+        if st.get("status") == "done" and old.get("status") != "done":
+            delivered[tid] = {**row, "evidence": st.get("evidence", []), "note": st.get("note", "")}
+        if st.get("needsUser") and not old.get("needsUser"):
+            waiting_new.append({**row, "question": (st.get("ask") or {}).get("question") or st.get("note", "")})
+        if ev.get("op") == "answer":
+            ans = st.get("answer") or {}
+            answered.append({**row, "question": ans.get("question"), "answer": ans.get("text"), "choice": ans.get("choice")})
+    upto, *_ = fold([ev for ev in events if (parse_time(ev.get("at") or "") or start) < end])
+    in_progress = sum(1 for t in upto.values() if t.get("status") == "in_progress")
+    sha_refs = [(e_.split(":", 1)[1], tid) for tid, t in tickets.items() for e_ in t.get("evidence", []) if e_.startswith("sha:")]
+
+    repos_out, releases = [], 0
+    for r in git_repos(projects).values():
+        rc, log = run(["git", "-C", r["path"], "log", "--exclude=refs/stash", "--all", f"--since={start.isoformat()}",
+                       f"--until={end.isoformat()}", "--format=%H%x1f%an%x1f%cI%x1f%s"], timeout=60)
+        commits = []
+        for line in log.splitlines() if rc == 0 else []:
+            parts = line.split("\x1f")
+            if len(parts) == 4 and in_window(parts[2], start, end):
+                commits.append({"sha": parts[0], "author": parts[1], "at": parts[2], "subject": parts[3],
+                                "tickets": sorted({tid for pre, tid in sha_refs if parts[0].startswith(pre)})})
+        rc, refs = run(["git", "-C", r["path"], "for-each-ref", "refs/tags",
+                        "--format=%(refname:short)%1f%(creatordate:iso-strict)"])
+        tags = [{"name": n_, "at": at} for n_, _, at in (l.partition("\x1f") for l in (refs.splitlines() if rc == 0 else []))
+                if in_window(at, start, end)]
+        rel = []
+        gh = github_of(projects.get(r["project"], {})) if r["project"] else None
+        gh_exe = None if offline else gh_bin()
+        if gh and gh_exe:
+            rc, res = run([gh_exe, "release", "list", "-R", gh, "--limit", "20", "--json", "tagName,name,publishedAt"])
+            try:
+                rel = [x for x in json.loads(res) if in_window(x.get("publishedAt"), start, end)] if rc == 0 else []
+            except ValueError:
+                rel = []
+        releases += len(rel)
+        if commits or tags or rel:
+            repos_out.append({**r, "commits": commits, "tags": tags, "releases": rel})
+    repos_out.sort(key=lambda r: -len(r["commits"]))
+    by_project = {}
+    for d in delivered.values():
+        by_project.setdefault(d["project"], {"delivered": 0, "commits": 0})["delivered"] += 1
+    for r in repos_out:
+        by_project.setdefault(r["project"] or r["name"], {"delivered": 0, "commits": 0})["commits"] += len(r["commits"])
+    stats = {"delivered": len(delivered), "commits": sum(len(r["commits"]) for r in repos_out), "releases": releases,
+             "inProgress": in_progress, "newWaiting": len(waiting_new), "answered": len(answered),
+             "byProject": by_project}
+    return {"date": date, "window": [start.isoformat(), end.isoformat()], "generatedAt": now(), "stats": stats,
+            "delivered": sorted(delivered.values(), key=lambda d: d["at"] or ""), "repos": repos_out,
+            "newWaiting": waiting_new, "answered": answered, "coord": coord_cost(start, end),
+            "projectNames": {pid: p.get("name") or pid for pid, p in projects.items()}}
+
+
+# ---------- coordination cost ----------
+
+CLAUDE_PROJECTS = pathlib.Path(os.environ.get("TICKET_CLAUDE_PROJECTS") or pathlib.Path.home() / ".claude/projects")
+CTX_LOG = pathlib.Path(os.environ.get("TICKET_CTX_LOG") or HOME / "logs/ctx-handoff/ctx.jsonl")
+ORCH_ROLES = set(SHARED_ORCH_ROLES)
+COORD_TARGET = 0.30
+RECV_RE = re.compile(r"\[msg ([0-9a-f]{6,32}) ·")
+SENT_RE = re.compile(r"herdr-send: [^\n]*?\bid=([0-9a-f]{6,32})")
+
+
+def weight(model, u):
+    """cache_read×0.1, cache_write×1.25, input×1, output×5; Sonnet×0.6, Haiku×0.2, else ×1."""
+    w = ((u.get("input_tokens") or 0) + 0.1 * (u.get("cache_read_input_tokens") or 0)
+         + 1.25 * (u.get("cache_creation_input_tokens") or 0) + 5 * (u.get("output_tokens") or 0))
+    m = (model or "").lower()
+    return w * (0.6 if "sonnet" in m else 0.2 if "haiku" in m else 1.0)
+
+
+def jsonl_rows(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+    except OSError:
+        return
+
+
+def coord_cost(start, end):
+    """Orchestrators' share of weighted tokens in [start, end), workflow runs left out."""
+    roles = {}
+    try:
+        roles = json.loads((HOME / "roles.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    sent = {r.get("id"): r for r in jsonl_rows(HOME / "messages/sent.jsonl") if r.get("id")}
+    ctx = {r.get("session_id"): r.get("agent") for r in jsonl_rows(CTX_LOG) if r.get("session_id") and r.get("agent")}
+    t0 = start.timestamp()
+    msgs, votes = {}, {}          # (session, msg key) -> (weight, output); session -> {agent: n}
+    files = []
+    try:
+        for f in CLAUDE_PROJECTS.glob("*/**/*.jsonl"):
+            if "workflows" in f.relative_to(CLAUDE_PROJECTS).parts:
+                continue
+            try:
+                if f.stat().st_mtime >= t0:
+                    files.append(f)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    for f in files:
+        parts = f.relative_to(CLAUDE_PROJECTS).parts
+        sub = "subagents" in parts
+        sid = parts[parts.index("subagents") - 1] if sub else f.stem
+        for r in jsonl_rows(f):
+            typ = r.get("type")
+            m = r.get("message") or {}
+            if typ == "user" and not sub:
+                c = m.get("content")
+                if isinstance(c, str):
+                    for mid in RECV_RE.findall(c):
+                        to = (sent.get(mid) or {}).get("to")
+                        if to:
+                            votes.setdefault(sid, {}).setdefault(to, 0)
+                            votes[sid][to] += 1
+                elif isinstance(c, list):
+                    text = json.dumps([b.get("content") for b in c if isinstance(b, dict) and b.get("type") == "tool_result"],
+                                      ensure_ascii=False)
+                    for mid in SENT_RE.findall(text):
+                        fr = (sent.get(mid) or {}).get("from")
+                        if fr:
+                            votes.setdefault(sid, {}).setdefault(fr, 0)
+                            votes[sid][fr] += 1
+                continue
+            if typ != "assistant" or not isinstance(m.get("usage"), dict) or m.get("model") == "<synthetic>":
+                continue
+            if not in_window(r.get("timestamp"), start, end):
+                continue
+            key = (sid, m.get("id") or r.get("uuid"), r.get("requestId"))
+            out_tok = m["usage"].get("output_tokens") or 0
+            if key in msgs and msgs[key][1] >= out_tok:
+                continue
+            msgs[key] = (weight(m.get("model"), m["usage"]), out_tok)
+    per_session = {}
+    for (sid, *_), (w, _) in msgs.items():
+        per_session[sid] = per_session.get(sid, 0) + w
+    by_agent, unattributed, n_att, n_un = {}, 0.0, 0, 0
+    for sid, w in per_session.items():
+        agent = ctx.get(sid) or (max(votes[sid].items(), key=lambda kv: kv[1])[0] if votes.get(sid) else None)
+        if not agent or agent not in roles:
+            unattributed += w
+            n_un += 1
+            continue
+        n_att += 1
+        by_agent[agent] = by_agent.get(agent, 0) + w
+    is_orch = lambda a: (roles.get(a) or {}).get("role") in ORCH_ROLES
+    orch = sum(w for a, w in by_agent.items() if is_orch(a))
+    workers = sum(w for a, w in by_agent.items() if not is_orch(a))
+    share = round(orch / (orch + workers), 4) if orch + workers else None
+    return {"orch": round(orch, 1), "workers": round(workers, 1), "unattributed": round(unattributed, 1),
+            "share": share, "target": COORD_TARGET, "ok": None if share is None else share < COORD_TARGET,
+            "sessions": {"attributed": n_att, "unattributed": n_un},
+            "byAgent": [{"agent": a, "orch": is_orch(a), "weighted": round(w, 1)}
+                        for a, w in sorted(by_agent.items(), key=lambda kv: -kv[1])]}
+
+
+def coord_html(c):
+    e = html.escape
+    if not c or c.get("share") is None:
+        return '<h2>Coordination Cost</h2><p class="muted">No attributed herdr agent token usage on this day.</p>'
+    pct = lambda x: f"{x * 100:.1f}%"
+    verdict = "on target" if c["ok"] else "above target"
+    o = [f'<h2>Coordination Cost</h2><p>Orchestrator share of weighted tokens: <b>{pct(c["share"])}</b> (target &lt; {pct(c["target"])}, '
+         f'<b>{verdict}</b>). Weights: cache read x0.1, cache write x1.25, input x1, output x5; Sonnet x0.6, Haiku x0.2. '
+         f'Workflow runs excluded; {c["sessions"]["unattributed"]} unattributed session(s) ({c["unattributed"]:,.0f}) excluded.</p>',
+         '<div class="tbl"><table><thead><tr><th>Agent</th><th>Role</th><th>Weighted tokens</th></tr></thead><tbody>']
+    o += [f'<tr><td class="mono">{e(a["agent"])}</td><td>{"orchestrator" if a["orch"] else "worker"}</td>'
+          f'<td class="mono">{a["weighted"]:,.0f}</td></tr>' for a in c["byAgent"]]
+    o.append("</tbody></table></div>")
+    return "".join(o)
+
+
+def day_html(d):
+    e, s = html.escape, d["stats"]
+    hhmm = lambda iso: (parse_time(iso or "") or datetime.datetime.min).strftime("%H:%M")
+    names = d.get("projectNames", {})
+    o = ['<div class="stats">' + "".join(f'<div class="stat"><b>{v}</b><span>{k}</span></div>' for k, v in (
+        ("Delivered (done)", s["delivered"]), ("Commits", s["commits"]), ("Releases / tags", s["releases"] + sum(len(r["tags"]) for r in d["repos"])),
+        ("In progress", s["inProgress"]), ("New waiting", s["newWaiting"]), ("Answered", s["answered"]))) + "</div>"]
+    if s["byProject"]:
+        o.append("<p>" + "".join(f'<span class="chip">{e(names.get(p, p or "?"))}: done {v["delivered"]} · commits {v["commits"]}</span>'
+                                 for p, v in sorted(s["byProject"].items(), key=lambda kv: -kv[1]["delivered"] - kv[1]["commits"])) + "</p>")
+    o.append("<h2>Delivered</h2>")
+    if d["delivered"]:
+        o.append('<div class="tbl"><table><thead><tr><th>Ticket</th><th>Title</th><th>Project</th><th>Evidence</th><th>Time</th><th>Owner</th>'
+                 "</tr></thead><tbody>")
+        o += [f'<tr><td class="mono nw">{e(x["id"])}</td><td>{e(x["title"])}</td><td>{e(names.get(x["project"], x["project"] or ""))}</td>'
+              f'<td class="ev">{"<br>".join(link_html(v) for v in x["evidence"])}</td><td class="mono nw">{hhmm(x["at"])}</td>'
+              f'<td class="mono">{e(x["owner"])}</td></tr>' for x in d["delivered"]]
+        o.append("</tbody></table></div>")
+    else:
+        o.append('<p class="muted">No tickets marked done on this day.</p>')
+    o.append("<h2>Commits (by repo)</h2>")
+    if not d["repos"]:
+        o.append('<p class="muted">No commits on this day.</p>')
+    for r in d["repos"]:
+        chips = "".join(f'<span class="chip new">tag {e(t["name"])}</span>' for t in r["tags"]) + \
+                "".join(f'<span class="chip new">release {e(x.get("tagName", ""))}</span>' for x in r["releases"])
+        proj = f'<span class="chip">{e(names.get(r["project"], r["project"]))}</span>' if r["project"] else ""
+        o.append(f'<div class="repo"><details{" open" if len(r["commits"]) <= 12 else ""}><summary><b>{e(r["name"])}</b>{proj}'
+                 f'<span class="muted"> · {len(r["commits"])} commit(s)</span>{chips}</summary><ul class="commits">')
+        o += [f'<li><span class="mono">{e(c["sha"][:7])}</span><span class="mono muted t">{hhmm(c["at"])}</span>'
+              f'<span>{e(c["subject"])}' + "".join(f'<span class="chip new">{e(t)}</span>' for t in c["tickets"]) + "</span></li>"
+              for c in r["commits"]]
+        o.append("</ul></details></div>")
+    if "coord" in d:
+        o.append(coord_html(d["coord"]))
+    if d["newWaiting"]:
+        o.append("<h2>New Questions</h2><ul>" + "".join(
+            f'<li><span class="mono">{e(x["id"])}</span> {e(x["question"] or x["title"])} <span class="muted">({e(x["owner"])})</span></li>'
+            for x in d["newWaiting"]) + "</ul>")
+    if d["answered"]:
+        o.append("<h2>Answered</h2><ul>" + "".join(
+            f'<li><span class="mono">{e(x["id"])}</span> {e(x["question"] or "")} -> "{e(x["answer"] or "")}"</li>'
+            for x in d["answered"]) + "</ul>")
+    return "\n".join(o)
+
+
+DAILY_JS = """<script>
+function openHash(){var el=location.hash&&document.getElementById(location.hash.slice(1));
+if(el&&el.tagName==='DETAILS'){el.open=true;el.scrollIntoView();}}
+window.addEventListener('hashchange',openHash);openHash();
+</script>"""
+
+
+def cmd_daily(a):
+    t_now = parse_time(now())
+    date = a.date or day_of(t_now).isoformat()
+    try:
+        datetime.date.fromisoformat(date)
+    except ValueError:
+        raise Reject("--date must be YYYY-MM-DD")
+    d = day_data(date, a.offline)
+    win = f"{d['window'][0][:16].replace('T', ' ')} to {d['window'][1][:16].replace('T', ' ')}"
+    write_text(DAILY / f"{date}.json", json.dumps(d, ensure_ascii=False, indent=1) + "\n")
+    write_text(DAILY / f"{date}.html", page(f"Daily Delivery {date}", f"<h1>Daily Delivery {date}</h1>"
+                                            f'<p class="sub">{html.escape(win)}. Generated by ticket daily ({html.escape(now())}).</p>' + day_html(d)))
+    days = []
+    for f in sorted(DAILY.glob("*.json"), reverse=True):
+        try:
+            days.append(json.loads(f.read_text(encoding="utf-8")))
+        except ValueError:
+            continue
+    body = ["<h1>Daily Delivery</h1>", f'<p class="sub">Generated by ticket daily ({html.escape(now())}). Day boundary 04:00 local.</p>',
+            '<nav class="days">' + "".join(f'<a href="#d-{x["date"]}">{x["date"]}</a>' for x in days) + "</nav>"]
+    for i, x in enumerate(days):
+        body.append(f'<details class="day" id="d-{x["date"]}"{" open" if i == 0 else ""}><summary>{x["date"]}'
+                    f'<span class="muted"> (done {x["stats"]["delivered"]} · commits {x["stats"]["commits"]})</span></summary>'
+                    + day_html(x) + "</details>")
+    write_text(DAILY / "index.html", page("Daily Delivery", "\n".join(body), DAILY_JS))
+    s = d["stats"]
+    out({"date": date, "html": str(DAILY / f"{date}.html"), "json": str(DAILY / f"{date}.json"),
+         "index": str(DAILY / "index.html"), "delivered": s["delivered"], "commits": s["commits"],
+         "releases": s["releases"], "inProgress": s["inProgress"], "newWaiting": s["newWaiting"],
+         "coordShare": (d.get("coord") or {}).get("share")})
+
+
+# ---------- main ----------
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        print(f"ticket: {message}", file=sys.stderr)
+        sys.exit(2)
+
+
+def main():
+    ap = Parser(prog="ticket", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=Parser)
+
+    p = sub.add_parser("put")
+    p.add_argument("id")
+    for k in ("title", "status", "note", "owner", "project", "handoff", "depends", "by", "approved-by", "lead",
+              "verified", "contract"):
+        p.add_argument(f"--{k}")
+    p.add_argument("--evidence", action="append")
+    p.add_argument("--brief-bg"); p.add_argument("--brief-look"); p.add_argument("--brief-file", action="append")
+    p.add_argument("--done-check"); p.add_argument("--done-check-cwd")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_put)
+
+    p = sub.add_parser("ask")
+    p.add_argument("id"); p.add_argument("question")
+    p.add_argument("--context"); p.add_argument("--options"); p.add_argument("--rec"); p.add_argument("--rec-why")
+    p.add_argument("--why"); p.add_argument("--terms")
+    p.add_argument("--urgent", action="store_true"); p.add_argument("--link", action="append")
+    p.add_argument("--default"); p.add_argument("--expires")
+    p.add_argument("--by")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_ask)
+
+    p = sub.add_parser("answer")
+    p.add_argument("id"); p.add_argument("text"); p.add_argument("--choice"); p.add_argument("--by")
+    p.add_argument("--ask", help="the question's askId (ticket show); refused when it is not the current question")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_answer)
+
+    p = sub.add_parser("veto")
+    p.add_argument("id"); p.add_argument("reason"); p.add_argument("--ask"); p.add_argument("--by")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_veto)
+
+    p = sub.add_parser("migrate-ask-ids")
+    p.add_argument("--dry-run", action="store_true"); p.add_argument("--require", action="store_true")
+    p.add_argument("--by")
+    p.set_defaults(fn=cmd_migrate_ask_ids)
+
+    p = sub.add_parser("answered")
+    p.add_argument("id"); p.add_argument("--note"); p.add_argument("--by")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_answered)
+
+    p = sub.add_parser("health")
+    p.add_argument("project"); p.add_argument("health"); p.add_argument("summary"); p.add_argument("--by")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_health)
+
+    p = sub.add_parser("project")
+    p.add_argument("id")
+    for k in ("name", "repo", "repo-path", "github", "orchestrator", "workspace", "by"):
+        p.add_argument(f"--{k}")
+    p.add_argument("--json", action="store_true", help="print the whole record (P4)")
+    p.set_defaults(fn=cmd_project)
+
+    p = sub.add_parser("ls")
+    p.add_argument("--mine", action="store_true"); p.add_argument("--project"); p.add_argument("--status")
+    p.add_argument("--needs-user", action="store_true"); p.add_argument("--json", action="store_true")
+    p.add_argument("--by"); p.add_argument("--all", action="store_true", help=f"text: more than {LS_MAX} rows")
+    p.add_argument("--archived", action="store_true", help="list only archived tickets")
+    p.set_defaults(fn=cmd_ls)
+
+    p = sub.add_parser("archive")
+    p.add_argument("id", nargs="?"); p.add_argument("--project"); p.add_argument("--reason")
+    p.add_argument("--force", action="store_true", help="also a ticket waiting on the user (clears its question)")
+    p.add_argument("--by"); p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_archive)
+
+    p = sub.add_parser("unarchive")
+    p.add_argument("id"); p.add_argument("reason"); p.add_argument("--by"); p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_unarchive)
+
+    p = sub.add_parser("show")
+    p.add_argument("id"); p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("donecheck")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_donecheck)
+
+    p = sub.add_parser("check")
+    p.add_argument("ids", nargs="*"); p.add_argument("--offline", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("render")
+    p.set_defaults(fn=cmd_render)
+
+    p = sub.add_parser("import")
+    p.add_argument("--board"); p.add_argument("--inbox"); p.add_argument("--by")
+    p.set_defaults(fn=cmd_import)
+
+    p = sub.add_parser("sync-inbox")
+    p.add_argument("--inbox"); p.add_argument("--by"); p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_sync_inbox)
+
+    p = sub.add_parser("decisions")
+    p.add_argument("--since-last", action="store_true"); p.add_argument("--slot", choices=SLOTS)
+    p.set_defaults(fn=cmd_decisions)
+
+    p = sub.add_parser("daily")
+    p.add_argument("--date"); p.add_argument("--offline", action="store_true")
+    p.set_defaults(fn=cmd_daily)
+
+    p = sub.add_parser("mode")
+    p.add_argument("mode", nargs="?"); p.add_argument("--by")
+    p.set_defaults(fn=cmd_mode)
+
+    a = ap.parse_args()
+    try:
+        a.fn(a)
+    except Reject as e:
+        print(f"ticket: {short_error(e)}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

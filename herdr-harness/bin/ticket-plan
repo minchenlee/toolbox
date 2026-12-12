@@ -1,0 +1,1583 @@
+#!/usr/bin/env python3
+"""ticket-plan: validate roadmaps/contracts, update contract fields, and toggle milestones.
+
+Usage:
+  ticket-plan lint [--json] [--file ROADMAP]
+  ticket-plan contract ls
+  ticket-plan contract set ID --kind roadmap|parked
+  ticket-plan ms ls ID
+  ticket-plan ms done|undo|resume ID CODE [--by NAME]
+  ticket-plan ms pause ID CODE TICKET [--by NAME]
+  ticket-plan ms owner ID CODE (NAME... | --clear) [--by NAME]
+
+Files (under $TICKET_HOME, defaulting to $HERDR_HARNESS_HOME):
+  - contracts/<id>.md (YAML/JSON front matter = card metadata, body = roadmap)
+  - roles.json, tasks/tasks.jsonl
+  - The contract's decision log is read from `- Decision log: `path`` in the body,
+    else the first `path:.../decisions.md` entry in front-matter `src`. Relative
+    paths resolve under $TICKET_HOME. Decision logs must never live inside contracts/.
+
+Exit codes:
+  0  done (lint: no errors)
+  1  refused or lint errors
+  2  bad usage or unparseable input file
+
+An incomplete `ms` write leaves $TICKET_HOME/.ticket-plan-pending.json containing the
+pending decision-log row. Subsequent `ms` writes stop and display it until manually resolved.
+"""
+import bisect
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import stat
+import sys
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+
+
+def _add_lib_path():
+    candidates = [
+        os.environ.get("HERDR_HARNESS_LIB"),
+        str(Path(__file__).resolve().parent.parent / "lib"),
+        str(Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "herdr-harness/lib"),
+    ]
+    for c in candidates:
+        if c and os.path.isdir(c) and c not in sys.path:
+            sys.path.insert(0, c)
+
+
+_add_lib_path()
+from harness_config import extra_roadmap_roots, harness_home, local_tz  # noqa: E402
+
+TZ = local_tz()
+HOME = Path(os.path.abspath(str(harness_home("TICKET_HOME"))))
+KINDS = ("roadmap", "parked")
+EXTRA_ROOTS = extra_roadmap_roots(HOME)
+
+# Must stay in sync with herdr-watch and skills/roadmap-mode.
+RM_HEAD_RE = re.compile(r"^\s{0,3}##\s*Milestones\b", re.I)
+RM_END_RE = re.compile(r"^\s{0,3}#{1,2}(?!#)")
+RM_ITEM_RE = re.compile(r"^\s*[-*+]\s*\[\s*([xX]?)\s*\]\s*(.*?)\s*$")
+RM_TITLE_CUT_RE = re.compile(
+    r"\s*—\s*Done check\s*:?|\s+(?:--|-)\s*Done check\s*:?|\s*Done check\s*:|\s+—\s+|⏸",
+    re.I,
+)
+
+CHECK_DONE = re.compile(r"^\s*- \[[xX]\]")
+CHECK_ANY = re.compile(r"^\s*- \[[ xX]\]")
+ROAD_CODE = re.compile(r"^- \[([ xX])\]\s+([A-Z]\d+)(?=[\s(·—:]|$)")
+MS_CODE = re.compile(r"^([A-Z]\d+)(?=[\s(·—:]|$)")
+OWNER_AT = re.compile(r"(?<![\w@./`-])@([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![\w@/`-])")
+OWNER_TAIL_RX = re.compile(r"(?<!\s)((?:\s+@[a-z][a-z0-9]*(?:-[a-z0-9]+)+)+)[\s.,;)]*$")
+_OWNER_NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+")
+_OWNER_CH = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+_OWNER_END = frozenset(".,;)")
+
+
+class _TailMatch:
+    def __init__(self, s, a, b):
+        self.string, self._a, self._b = s, a, b
+
+    def group(self, n=0):
+        return self.string[self._a : self._b] if n == 1 else self.string[self._a :]
+
+    def start(self, n=0):
+        return self._a
+
+    def end(self, n=0):
+        return self._b if n == 1 else len(self.string)
+
+    def span(self, n=0):
+        return self.start(n), self.end(n)
+
+
+class _OwnerTail:
+    def search(self, s):
+        i = len(s)
+        while i and (s[i - 1].isspace() or s[i - 1] in _OWNER_END):
+            i -= 1
+        b, pos, a = i, i, None
+        while True:
+            j = pos
+            while j and s[j - 1] in _OWNER_CH:
+                j -= 1
+            if j == pos or j < 2 or s[j - 1] != "@" or not _OWNER_NAME.fullmatch(s, j, pos):
+                break
+            k = j - 1
+            while k and s[k - 1].isspace():
+                k -= 1
+            if k == j - 1:
+                break
+            a = pos = k
+        return _TailMatch(s, a, b) if a is not None else None
+
+
+OWNER_TAIL = _OwnerTail()
+
+CONTRACT_DIR = "contracts"
+CONTRACT_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+FM_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*):[ \t]?(.*)$")
+FM_NOT = {"ms", "roadmap"}
+SEC_HEAD = re.compile(r"^\s{0,3}##(?!#)\s*(\S.*?)\s*$")
+SEC_END = re.compile(r"^\s{0,3}#{1,2}(?!#)")
+SEC_ITEM = re.compile(r"^[-*+]\s*\[\s*([xX]?)\s*\]\s*(.*?)\s*$")
+TITLE_CUT = RM_TITLE_CUT_RE
+SECTIONS = {"Milestones": ("done", "todo"), "Your actions": ("done", "mine"), "Out of scope": ("stop", "stop")}
+
+
+def no_json_constant(c):
+    raise ValueError(f"{c} is not JSON")
+
+
+def contract_title(body):
+    t = " ".join(TITLE_CUT.split(body, maxsplit=1)[0].split())
+    return t or " ".join(body.split())[:120]
+
+
+def parse_contract(text):
+    """Return (card fields with 'ms', problems)."""
+    lines = text.splitlines()
+    problems, card = [], {}
+    if not lines or lines[0].strip() != "---":
+        return None, ["line 1 is not --- (missing front matter)"]
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return None, ["front matter has no closing ---"]
+    for n, line in enumerate(lines[1:end], 2):
+        if not line.strip():
+            continue
+        m = FM_LINE.match(line)
+        if not m:
+            problems.append(f"line {n} is not key: value")
+            continue
+        k, raw = m.group(1), m.group(2)
+        if k in FM_NOT:
+            problems.append(f"line {n}: {k} is derived from the body and cannot be set in front matter")
+            continue
+        if k in card:
+            problems.append(f"line {n}: duplicate key {k}")
+            continue
+        try:
+            card[k] = json.loads(raw, parse_constant=no_json_constant)
+        except RecursionError:
+            problems.append(f"line {n}: {k} value nested too deeply")
+        except ValueError:
+            problems.append(f"line {n}: {k} value is not valid JSON")
+    ms, seen, sec = [], set(), None
+    for line in lines[end + 1 :]:
+        h = SEC_HEAD.match(line)
+        if h:
+            name = h.group(1)
+            sec = name if name in SECTIONS and name not in seen else None
+            if sec:
+                seen.add(sec)
+            continue
+        if SEC_END.match(line):
+            sec = None
+            continue
+        if sec:
+            m = SEC_ITEM.match(line)
+            if m:
+                on, off = SECTIONS[sec]
+                ms.append([on if m.group(1) else off, contract_title(m.group(2))])
+    card["ms"] = ms
+    return card, problems
+
+
+FIELD_TYPES = {
+    "name": str,
+    "kind": str,
+    "lead": str,
+    "bet": str,
+    "line": str,
+    "goal": str,
+    "accept": str,
+    "auth": str,
+    "stop": str,
+    "sug": str,
+    "col": int,
+    "tags": list,
+    "src": list,
+    "handoff": list,
+    "match": dict,
+}
+MATCH_KEYS = ("tickets", "prefix", "projects")
+
+
+def card_type_problems(card):
+    out = []
+    if not (isinstance(card.get("name"), str) and card["name"].strip()):
+        out.append("name must be a non-empty string")
+    for k, t in FIELD_TYPES.items():
+        if k in card and k != "name" and (not isinstance(card[k], t) or (t is int and isinstance(card[k], bool))):
+            out.append(f"{k} must be of type {t.__name__}")
+    for k in ("tags", "src"):
+        if isinstance(card.get(k), list) and not all(isinstance(x, str) for x in card[k]):
+            out.append(f"{k} entries must all be strings")
+    m = card.get("match")
+    if isinstance(m, dict):
+        for k, v in m.items():
+            if k not in MATCH_KEYS or not isinstance(v, list) or not all(isinstance(x, str) and x for x in v):
+                out.append(f"match.{k} must be a list of strings ({', '.join(MATCH_KEYS)})")
+    return out
+
+
+def skip_sections(lines, names):
+    out, skip = [], False
+    for x in lines:
+        h = SEC_HEAD.match(x)
+        if h or SEC_END.match(x):
+            skip = bool(h) and h.group(1) in names
+            if skip:
+                continue
+        if not skip:
+            out.append(x)
+    return out
+
+
+NOT_AGENT = ("Your actions", "Out of scope")
+CODE_SUFFIX = re.compile(r"^- \[[ xX]\]\s+([A-Z]\d+[a-z]+)(?=[\s(·—:]|$)")
+NAME_RE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+")
+TICKET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+PAUSE_RE = re.compile(r"\s*⏸(?:[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*))?")
+HEAD_OWNER = re.compile(r"^\s*[-*]\s*owner:\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)+)", re.I)
+HEAD_LOG = re.compile(r"^\s*[-*]\s*Decision log:\s*(.*)$", re.I)
+LINT_SECTIONS = ("Pre-decided", "Authority", "Hard stops")
+MAX_BYTES = 4 << 20
+
+
+class Changed(Exception):
+    """File modified on disk between read and write."""
+
+
+class Refused(Exception):
+    """Request refused (exit 1)."""
+
+
+class Usage(Exception):
+    """Bad arguments or unparseable input file (exit 2)."""
+
+
+def tilde(path):
+    rest = path[2:]
+    if not rest or rest.startswith("/"):
+        raise Refused(f"~/ must be followed by a relative path: {path}")
+    return Path.home() / rest
+
+
+def expand(path, home=None):
+    if not isinstance(path, str) or not path:
+        return None
+    if dotted(path):
+        raise Refused(f"path cannot contain . or ..: {path}")
+    if path.startswith("~/"):
+        return tilde(path)
+    p = Path(path)
+    return p if p.is_absolute() else (home or HOME) / p
+
+
+def safe_expand(path, home=None):
+    try:
+        return expand(path, home)
+    except Refused:
+        return None
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+# ---------- roadmap ----------
+
+
+class Item:
+    def __init__(self, i, line, m):
+        self.i, self.line = i, line
+        self.done, self.code = m.group(1) != " ", m.group(2)
+        tail = OWNER_TAIL.search(line)
+        self.owners = list(dict.fromkeys(OWNER_AT.findall(tail.group(1)))) if tail else []
+        p = PAUSE_RE.search(line)
+        self.paused = "⏸" in line and not self.done
+        self.pause = p.group(1) if p else None
+        body = line[m.end() :]
+        self.title = " ".join(RM_TITLE_CUT_RE.split(body, maxsplit=1)[0].split())
+        if tail and not RM_TITLE_CUT_RE.search(body):
+            self.title = " ".join(body[: tail.start() - m.end()].split())
+        self.has_check = bool(re.search(r"\bDone check\s*:", line, re.I))
+
+
+def fm_end(lines):
+    if not lines or lines[0].strip() != "---":
+        return None
+    return next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+
+
+def kept_lines(lines, names, start=0):
+    out, skip = [], False
+    for i in range(start, len(lines)):
+        x = lines[i]
+        h = SEC_HEAD.match(x)
+        if h or SEC_END.match(x):
+            skip = bool(h) and h.group(1) in names
+            if skip:
+                continue
+        if not skip:
+            out.append(i)
+    return out
+
+
+class Roadmap:
+    def __init__(self, text):
+        self.text = text
+        self.lines = text.splitlines()
+        e = fm_end(self.lines)
+        self.body = 0 if e is None else e + 1
+        self.items, seen = [], set()
+        self.dups = []
+        for i in kept_lines(self.lines, NOT_AGENT, self.body):
+            x = self.lines[i]
+            m = ROAD_CODE.match(x)
+            if m:
+                if m.group(2) in seen:
+                    self.dups.append((i, m.group(2)))
+                    continue
+                seen.add(m.group(2))
+                self.items.append(Item(i, x, m))
+
+    def item(self, code):
+        return next((it for it in self.items if it.code == code), None)
+
+    def prog(self):
+        lines = [self.lines[i] for i in kept_lines(self.lines, ("Out of scope",), self.body)]
+        total = sum(1 for x in lines if CHECK_ANY.match(x))
+        return [sum(1 for x in lines if CHECK_DONE.match(x)), total] if total else None
+
+    def owner(self):
+        return next((m.group(1) for m in map(HEAD_OWNER.match, self.lines[self.body :]) if m), None)
+
+    def log_file(self, card=None):
+        for x in self.lines[self.body :]:
+            m = HEAD_LOG.match(x)
+            if m:
+                field = m.group(1).strip()
+                bad = Refused(f"unreadable Decision log header (expected `path.md`): {one_line(field)[:200]}")
+                if "`" in field:
+                    spans = code_spans(field)
+                    if not spans:
+                        raise bad
+                    a, b = spans[0]
+                    n = len(field[a:b]) - len(field[a:b].lstrip("`"))
+                    r = field[a + n : b - n]
+                    if len(r) >= 2 and r[0] == r[-1] == " " and r.strip(" "):
+                        r = r[1:-1]
+                    if r != r.strip():
+                        raise Refused(f"Decision log path cannot have leading or trailing spaces: {r!r}")
+                else:
+                    r = field
+                    if any(c.isspace() for c in r):
+                        raise bad
+                if not r.endswith(".md") or len(r) <= 3 or "\0" in r:
+                    raise bad
+                if dotted(r):
+                    raise Refused(f"Decision log path cannot contain . or ..: {r}")
+                if "/" not in r:
+                    raise Refused(
+                        f"Decision log path must include a subfolder under TICKET_HOME (e.g. `plans/x/decisions.md`), "
+                        f"not a bare filename: {r} (bare filenames would resolve inside contracts/)"
+                    )
+                return expand(r)
+        for s in (card or {}).get("src") or []:
+            if isinstance(s, str) and s.startswith("path:") and s[5:].rsplit("/", 1)[-1] == "decisions.md":
+                r = s[5:]
+                if "/" not in r or "\0" in r:
+                    continue
+                if dotted(r):
+                    raise Refused(f"Decision log path in src cannot contain . or ..: {r}")
+                return expand(r)
+        raise Refused("missing Decision log: expected `- Decision log: `path.md`` in body or `path:.../decisions.md` in `src`")
+
+
+def read_roadmap(text):
+    return Roadmap(text)
+
+
+def lint_roadmap(rd, tickets, roles):
+    out = []
+    start = next((i for i, x in enumerate(rd.lines) if RM_HEAD_RE.match(x)), None)
+    if start is None:
+        return [("error", "missing `## Milestones` heading (required by herdr-watch)")]
+    n_items = 0
+    for x in rd.lines[start + 1 :]:
+        if RM_END_RE.match(x):
+            break
+        if not x.strip() or x.strip().startswith("<!--"):
+            continue
+        m = RM_ITEM_RE.match(x)
+        if not m:
+            if not x[:1].isspace():
+                out.append(("error", f"line does not start with a checkbox (indent continuation lines): {x.strip()[:80]}"))
+            continue
+        n_items += 1
+        if x[:1].isspace():
+            continue
+        s = CODE_SUFFIX.match(x)
+        if s:
+            out.append(("error", f"code {s.group(1)} in {m.group(2)[:60]!r} must not have a letter suffix (use M1, C2, etc.)"))
+        elif not ROAD_CODE.match(x):
+            out.append(("warn", f"{m.group(2)[:60]!r} does not start with `- [ ] <Code> ...`"))
+    if not n_items:
+        out.append(("error", "no checklist items under `## Milestones`"))
+    for i, code_val in rd.dups:
+        out.append(("error", f"duplicate milestone code {code_val} (line {i + 1})"))
+    for it in rd.items:
+        if it.paused:
+            if not it.pause:
+                out.append(("error", f"{it.code} has ⏸ without a ticket id"))
+            elif tickets is not None and it.pause not in tickets:
+                out.append(("error", f"{it.code} ⏸ {it.pause} not found in tasks.jsonl"))
+        if not it.done and not it.has_check:
+            out.append(("warn", f"{it.code} is missing a `Done check:`"))
+        for n in it.owners:
+            if roles is not None and n not in roles:
+                out.append(("warn", f"{it.code} owner @{n} not found in roles.json"))
+    heads = [x for x in rd.lines if re.match(r"^\s{0,3}##\s", x)]
+    for sname in LINT_SECTIONS:
+        if not any(sname.lower() in h.lower() for h in heads):
+            out.append(("warn", f"missing `## {sname}` section"))
+    return out
+
+
+# ---------- inputs ----------
+
+
+def read_json(path, what):
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        raise Usage(f"missing {what}: {path}")
+    try:
+        return json.loads(raw.decode("utf-8")), raw
+    except (ValueError, UnicodeDecodeError) as e:
+        raise Usage(f"{what} is not valid JSON ({path}): {e}")
+
+
+def contract_path(cid, home=None):
+    if not isinstance(cid, str) or not CONTRACT_ID.match(cid):
+        raise Usage(f"contract id must be lowercase alphanumeric and '-' (1-40 chars): {cid!r}")
+    return (home or HOME) / CONTRACT_DIR / (cid + ".md")
+
+
+def read_contract_dir(home=None):
+    home = Path(home or HOME)
+    root = canon(home)
+    if root is None:
+        raise Usage(f"TICKET_HOME must be a real directory path: {home}")
+    cdir = home / CONTRACT_DIR
+    if not os.path.lexists(cdir):
+        raise Usage(f"contracts directory not found: {cdir}")
+    try:
+        dfd = open_dir(root[1], [CONTRACT_DIR])
+    except Refused as e:
+        raise Usage(f"contracts directory cannot be a symlink ({cdir}): {e}")
+    try:
+        out = {}
+        for name in sorted(x for x in os.listdir(dfd) if x.endswith(".md")):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            except OSError as e:
+                out[name] = f"unreadable ({e.__class__.__name__}; symlinks refused)"
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    out[name] = "not a regular file"
+                    continue
+                with os.fdopen(fd, "rb") as f:
+                    fd = None
+                    raw = f.read(MAX_BYTES + 1)
+                out[name] = raw if len(raw) <= MAX_BYTES else f"file too large (> {MAX_BYTES} bytes)"
+            except OSError as e:
+                out[name] = f"read failed ({e.__class__.__name__})"
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        return out
+    finally:
+        os.close(dfd)
+
+
+def load_contracts(home=None):
+    files = read_contract_dir(home)
+    cards, problems, texts = [], [], {}
+    for name, raw in files.items():
+        cid = name[:-3]
+        if not CONTRACT_ID.match(cid):
+            problems.append((name, "filename is not a valid contract id (lowercase alphanumeric and '-')"))
+            continue
+        if isinstance(raw, str):
+            problems.append((name, raw))
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            problems.append((name, f"not valid UTF-8 ({e.reason})"))
+            continue
+        card, ps = parse_contract(text)
+        problems += [(name, p) for p in ps]
+        if card is None:
+            continue
+        tps = card_type_problems(card)
+        if tps:
+            problems += [(name, p) for p in tps]
+            continue
+        if card.get("id", cid) != cid:
+            problems.append((name, f"front-matter id {card.get('id')!r} does not match filename {cid!r}"))
+            continue
+        card["id"] = cid
+        card["roadmap"] = f"{CONTRACT_DIR}/{name}"
+        cards.append(card)
+        texts[cid] = text
+    return {"contracts": cards}, problems, texts
+
+
+def load_roles():
+    try:
+        d, _ = read_json(HOME / "roles.json", "roles.json")
+    except Usage:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def load_tickets():
+    try:
+        f = open(HOME / "tasks/tasks.jsonl", "rb")
+    except OSError:
+        return None
+    out = set()
+    with f:
+        for raw in f:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and isinstance(e.get("id"), str) and e.get("kind", "ticket") == "ticket":
+                out.add(e["id"])
+    return out
+
+
+def dotted(s):
+    return isinstance(s, str) and any(x in (".", "..") for x in s.replace("\\", "/").split("/"))
+
+
+SYS_LINKS = ("/var", "/tmp", "/etc")
+
+
+def canon(p):
+    """Return (written_abs_path, real_path), refusing symlinks except standard macOS /private links."""
+    ap = os.path.abspath(str(p))
+    want = ap
+    if sys.platform == "darwin":
+        for a in SYS_LINKS:
+            if want == a or want.startswith(a + "/"):
+                want = "/private" + want
+    rp = os.path.realpath(ap)
+    if rp != want or not os.path.isdir(rp):
+        return None
+    return ap, rp
+
+
+def roots():
+    extras = [r if r.is_absolute() else Path.home() / r for r in EXTRA_ROOTS]
+    out = [canon(HOME)] + [canon(r) for r in extras]
+    return [x for x in out if x]
+
+
+def place(path):
+    p = str(path)
+    if not p.startswith("/"):
+        raise Refused(f"absolute path required: {p}")
+    if dotted(p) or "\0" in p:
+        raise Refused(f"path cannot contain . or ..: {p}")
+    p = os.path.normpath(p)
+    for written, real in roots():
+        for r in (written, real):
+            rs = r.rstrip("/") + "/"
+            if p.startswith(rs):
+                rel = p[len(rs) :].split("/")
+                if rel and rel[-1]:
+                    return real, rel[:-1], rel[-1]
+    allowed = ", ".join(w for w, _ in roots())
+    raise Refused(f"path is outside allowed directories ({allowed}): {p}")
+
+
+def open_dir(root, folders):
+    names = [x for x in str(root).split("/") if x] + list(folders)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    for name in names:
+        try:
+            nfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError as e:
+            os.close(fd)
+            raise Refused(f"path component {name!r} is not a directory or is a symlink ({e.__class__.__name__})")
+        os.close(fd)
+        fd = nfd
+    return fd
+
+
+_HELD = set()
+
+
+def dir_lock(dfd):
+    st = os.fstat(dfd)
+    key = (st.st_dev, st.st_ino)
+    if key in _HELD:
+        return False
+    fcntl.flock(dfd, fcntl.LOCK_EX)
+    _HELD.add(key)
+    return key
+
+
+def dir_unlock(key):
+    if key:
+        _HELD.discard(key)
+
+
+class Spot:
+    def __init__(self, path, under=None):
+        root, folders, self.name = place(str(path))
+        self.path = Path(os.path.normpath(str(path)))
+        self.held = False
+        if under is None:
+            self.dfd = open_dir(root, folders)
+            return
+        try:
+            self.dfd = os.open(CONTRACT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=under)
+        except OSError as e:
+            raise Refused(f"contracts directory {self.path.parent} is not a directory or is a symlink ({e.__class__.__name__})")
+
+    def close(self):
+        if self.dfd is not None:
+            dir_unlock(self.held)
+            os.close(self.dfd)
+            self.dfd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def lock(self):
+        self.held = dir_lock(self.dfd)
+
+    def open(self, flags=os.O_RDONLY, mode=0o644):
+        try:
+            fd = os.open(self.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode, dir_fd=self.dfd)
+        except FileNotFoundError:
+            raise
+        except OSError as e:
+            raise Refused(f"cannot open {self.path} ({e.__class__.__name__}; symlinks refused)")
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise Refused(f"not a regular file: {self.path}")
+        return fd
+
+    def read(self):
+        fd = self.open()
+        with os.fdopen(fd, "rb") as f:
+            b = f.read(MAX_BYTES + 1)
+        if len(b) > MAX_BYTES:
+            raise Refused(f"file too large (> {MAX_BYTES} bytes): {self.path}")
+        return b
+
+    def ident(self):
+        fd = self.open()
+        try:
+            st = os.fstat(fd)
+            return st.st_dev, st.st_ino
+        finally:
+            os.close(fd)
+
+    def still_here(self):
+        try:
+            root, folders, _ = place(str(self.path))
+            fd = open_dir(root, folders)
+        except Refused as e:
+            raise Refused(f"{self.path.parent} moved or changed during write ({e}); aborted")
+        try:
+            a, b = os.fstat(fd), os.fstat(self.dfd)
+        finally:
+            os.close(fd)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+            raise Refused(f"{self.path.parent} moved or replaced during write; aborted")
+
+    def tmp_re(self):
+        return re.compile(r"\." + re.escape(self.name) + r"\.tp-tmp-[0-9a-f]{32}")
+
+    def sweep(self):
+        rx = self.tmp_re()
+        for e in os.scandir(self.dfd):
+            if rx.fullmatch(e.name):
+                try:
+                    if stat.S_ISREG(os.stat(e.name, dir_fd=self.dfd, follow_symlinks=False).st_mode):
+                        os.unlink(e.name, dir_fd=self.dfd)
+                except OSError:
+                    pass
+
+    def replace(self, data, before, ready=None):
+        self.renaming = False
+        fd = self.open()
+        try:
+            mode = os.fstat(fd).st_mode & 0o7777
+        finally:
+            os.close(fd)
+        self.sweep()
+        tmp = f".{self.name}.tp-tmp-{secrets.token_hex(16)}"
+        tfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.dfd)
+        try:
+            with os.fdopen(tfd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+            if sha(self.read()) != before:
+                raise Changed(f"{self.path} changed between read and write; aborted, re-run")
+            if ready:
+                ready()
+                if sha(self.read()) != before:
+                    raise Changed(f"{self.path} changed between read and write; aborted, re-run")
+            self.still_here()
+            self.renaming = True
+            os.replace(tmp, self.name, src_dir_fd=self.dfd, dst_dir_fd=self.dfd)
+            tmp = None
+            os.fsync(self.dfd)
+        finally:
+            if tmp:
+                try:
+                    os.unlink(tmp, dir_fd=self.dfd)
+                except OSError:
+                    pass
+
+
+def read_text(path):
+    with Spot(path) as sp:
+        return sp.read()
+
+
+def card_problems(text, cid=None):
+    card, ps = parse_contract(text)
+    ps = ps + (card_type_problems(card) if card is not None else [])
+    if cid is not None and card is not None and card.get("id", cid) != cid:
+        ps.append(f"front-matter id {card.get('id')!r} does not match filename {cid!r}")
+    return card, ps
+
+
+def in_contracts(p):
+    top = path_keys(HOME / CONTRACT_DIR)
+    return any(k == t or k.startswith(t.rstrip("/") + "/") for k in path_keys(p) for t in top)
+
+
+# ---------- commands ----------
+
+
+def lint_all(file_only=None):
+    tickets, roles = load_tickets(), load_roles()
+    out = []
+    if file_only:
+        p = Path(file_only)
+        try:
+            with open(p, "rb") as f:
+                rd = Roadmap(f.read(MAX_BYTES).decode("utf-8", "replace"))
+        except OSError as e:
+            return [(str(p), "error", f"unreadable: {e.__class__.__name__}")]
+        return [(str(p), lv, msg) for lv, msg in lint_roadmap(rd, tickets, roles)]
+    d, problems, texts = load_contracts()
+    out += [(name[:-3], "error", f"{name}: {msg}") for name, msg in problems]
+    pointed = set()
+    for c in d["contracts"]:
+        cid = c["id"]
+        path = contract_path(cid)
+        pointed.add(os.path.normcase(os.path.realpath(path)))
+        rd = Roadmap(texts[cid])
+        if c.get("kind") not in KINDS:
+            out.append((cid, "warn", f"kind is {c.get('kind')!r}, expected one of {', '.join(KINDS)}"))
+        if c.get("kind") == "roadmap" or any(RM_HEAD_RE.match(x) for x in rd.lines):
+            out += [(cid, lv, msg) for lv, msg in lint_roadmap(rd, tickets, roles)]
+        try:
+            log = rd.log_file(c)
+            if in_contracts(log):
+                raise Refused(f"decision log {log} is inside contracts/")
+        except Refused as e:
+            out.append((cid, "warn", f"{e}; non-owners updating milestones via `ms` will be refused"))
+        owner = rd.owner()
+        r = (roles or {}).get(owner) if owner else None
+        if isinstance(r, dict) and r.get("roadmap") and not r.get("retired"):
+            rr = Path(os.path.expanduser(str(r["roadmap"])))
+            if os.path.normcase(os.path.realpath(rr)) != os.path.normcase(os.path.realpath(path)):
+                out.append(
+                    (
+                        cid,
+                        "warn",
+                        f"roles.json roadmap for {owner} is {r['roadmap']}, not contract file {path}",
+                    )
+                )
+    for name, r in sorted((roles or {}).items()):
+        if isinstance(r, dict) and r.get("roadmap") and not r.get("retired"):
+            rr = Path(os.path.expanduser(str(r["roadmap"])))
+            if os.path.normcase(os.path.realpath(rr)) not in pointed:
+                out.append(("roles", "warn", f"{name} roadmap {r['roadmap']} is not a contract file under contracts/"))
+    return out
+
+
+def cmd_lint(args):
+    as_json = "--json" in args
+    f = args[args.index("--file") + 1] if "--file" in args and args.index("--file") + 1 < len(args) else None
+    if "--file" in args and not f:
+        raise Usage("--file requires a path")
+    items = lint_all(f)
+    errs = sum(1 for _, lv, _ in items if lv == "error")
+    warns = len(items) - errs
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "errors": errs,
+                    "warnings": warns,
+                    "items": [{"contract": c, "level": lv, "msg": m} for c, lv, m in items],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        for c, lv, m in sorted(items, key=lambda x: x[1] != "error"):
+            print(f"{'ERR' if lv == 'error' else 'WARN'} {c}: {m}")
+        print(f"{errs} error(s), {warns} warning(s)")
+    return 1 if errs else 0
+
+
+def set_field(raw, key, value, cid=None):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Refused(f"contract file is not valid UTF-8 ({e.reason})")
+    card, ps = card_problems(text, cid)
+    if card is None or ps:
+        raise Refused("contract file has existing problems; fix first: " + "; ".join(ps))
+    keep, plain = text.splitlines(keepends=True), text.splitlines()
+    end = fm_end(plain)
+    line = f"{key}: " + json.dumps(value, ensure_ascii=False, allow_nan=False)
+    at = next((i for i in range(1, end) if (m := FM_LINE.match(plain[i])) and m.group(1) == key), None)
+    if at is not None:
+        keep[at] = line + keep[at][len(plain[at]) :]
+    else:
+        keep.insert(end, line + (keep[0][len(plain[0]) :] or "\n"))
+    new = "".join(keep)
+    card2, ps2 = card_problems(new)
+    body = "".join(text.splitlines(keepends=True)[end + 1 :])
+    e2 = fm_end(new.splitlines())
+    if (
+        card2 is None
+        or ps2
+        or card2 != dict(card, **{key: value})
+        or e2 is None
+        or "".join(new.splitlines(keepends=True)[e2 + 1 :]) != body
+    ):
+        raise Refused("field update changed unrelated contract content; aborted: " + "; ".join(ps2 or []))
+    out = new.encode("utf-8")
+    if len(out) > MAX_BYTES:
+        raise Refused(f"updated contract would exceed {MAX_BYTES} bytes; aborted")
+    return out
+
+
+SET_TRIES = 3
+
+
+def cmd_contract(args):
+    if not args:
+        raise Usage("contract ls | contract set ID --kind roadmap|parked")
+    if args[0] == "ls":
+        d, problems, texts = load_contracts()
+        for name, msg in problems:
+            print(f"ticket-plan: ERR {name}: {msg}", file=sys.stderr)
+        for c in d["contracts"]:
+            prog = Roadmap(texts[c["id"]]).prog()
+            print(f"{c['id']:<12} {str(c.get('kind', '?')):<8} {f'{prog[0]}/{prog[1]}' if prog else '-':<7} {c['roadmap']}")
+        return 0
+    if args[0] != "set" or len(args) < 2:
+        raise Usage("contract set ID --kind roadmap|parked")
+    cid, rest = args[1], args[2:]
+    opts = {}
+    while rest:
+        k = rest.pop(0)
+        if k == "--roadmap":
+            raise Usage(
+                f"the roadmap lives in the contract file itself ({CONTRACT_DIR}/{cid}.md); edit its body directly"
+            )
+        if k != "--kind" or not rest:
+            raise Usage(f"unknown option: {k}")
+        opts[k] = rest.pop(0)
+    if not opts:
+        raise Usage("contract set requires --kind")
+    if opts["--kind"] not in KINDS:
+        raise Usage(f"--kind must be one of {', '.join(KINDS)}")
+    path = contract_path(cid)
+    with Journal() as jn:
+        note = jn.note()
+        if note:
+            print(f"ticket-plan: {note}", file=sys.stderr)
+        for n in range(SET_TRIES):
+            with Spot(path, under=jn.dfd) as sp:
+                sp.lock()
+                jn.still_here()
+                sp.still_here()
+                try:
+                    raw = sp.read()
+                except FileNotFoundError:
+                    raise Refused(f"contract not found: {cid} ({path})")
+                new = set_field(raw, "kind", opts["--kind"], cid)
+                if new == raw:
+                    print(f"{cid} unchanged")
+                    return 0
+                try:
+                    sp.replace(new, sha(raw), jn.still_here)
+                    break
+                except Changed:
+                    if n == SET_TRIES - 1:
+                        raise
+    print(f"updated {cid}")
+    return 0
+
+
+LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def code_spans(line):
+    runs, i, n = [], 0, len(line)
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    by_len = {}
+    for k, (a, b) in enumerate(runs):
+        by_len.setdefault(b - a, []).append(k)
+    out, i, r = [], 0, 0
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch != "`":
+            i += 1
+            continue
+        while runs[r][1] <= i:
+            r += 1
+        end = runs[r][1]
+        ks = by_len.get(end - i, [])
+        x = bisect.bisect_right(ks, r)
+        if x < len(ks):
+            close = runs[ks[x]]
+            out.append((i, close[1]))
+            i = close[1]
+        else:
+            i = end
+    return out
+
+
+def pause_in_code(line):
+    return any("⏸" in line[a:b] for a, b in code_spans(line))
+
+
+def edit_line(it, done=None, pause=False, unpause=False, owners=None):
+    line = it.line
+    tail = OWNER_TAIL.search(line)
+    names = OWNER_AT.findall(tail.group(1)) if tail else []
+    body, after = (line[: tail.start()], line[tail.end(1) :]) if tail else (line, "")
+    if (unpause or pause is not False) and "⏸" in body:
+        if pause_in_code(line):
+            raise Refused(f"line {it.i + 1} has ⏸ inside a code span (`...`); edit this line manually")
+        body = PAUSE_RE.sub("", body)
+    body = body.rstrip()
+    if pause:
+        body += " ⏸ " + pause
+    if owners is not None:
+        names = owners
+    if done is not None:
+        body = body[:3] + ("x" if done else " ") + body[4:]
+    out = body + "".join(" @" + n for n in dict.fromkeys(names))
+    rest = after.strip()
+    if rest:
+        if not names and not ROAD_CODE.match(out + rest) and ROAD_CODE.match(out + " " + rest):
+            out += " "
+        out += rest
+    return out
+
+
+def views(text):
+    rd = Roadmap(text)
+    ob = {it.code: (it.done, it.paused, it.pause, tuple(it.owners), it.title) for it in rd.items}
+    hw = [(i, m.group(1), m.group(2)) for i, m in milestone_lines(rd.lines)]
+    return rd, ob, hw
+
+
+def milestone_lines(lines):
+    start = next((i for i, x in enumerate(lines) if RM_HEAD_RE.match(x)), None)
+    out = []
+    if start is None:
+        return out
+    for i in range(start + 1, len(lines)):
+        if RM_END_RE.match(lines[i]):
+            break
+        m = RM_ITEM_RE.match(lines[i])
+        if m:
+            out.append((i, m))
+    return out
+
+
+def check_after(old, new, it):
+    a_rd, a_ob, a_hw = views(old)
+    b_rd, b_ob, b_hw = views(new)
+    if (
+        len(a_rd.lines) != len(b_rd.lines)
+        or set(a_ob) != set(b_ob)
+        or b_rd.item(it.code) is None
+        or b_rd.item(it.code).i != it.i
+    ):
+        raise Refused(f"edit would alter other lines or drop code {it.code}; aborted")
+    if any(a_ob[k] != b_ob[k] for k in a_ob if k != it.code):
+        raise Refused("edit would change another milestone; aborted")
+    if [x for x in a_hw if x[0] != it.i] != [x for x in b_hw if x[0] != it.i] or len(a_hw) != len(b_hw):
+        raise Refused("edit would alter milestones parsed by herdr-watch; aborted")
+
+
+def one_line(s):
+    return "".join(f"\\u{ord(ch):04x}" if ch in LINE_BREAKS else ch for ch in str(s))
+
+
+def code(s):
+    s = one_line(s)
+    n = max([len(x) for x in re.findall(r"`+", s)] + [0]) + 1
+    pad = " " if s.startswith("`") or s.endswith("`") or not s.strip() else ""
+    return "`" * n + pad + s + pad + "`" * n
+
+
+PENDING = ".ticket-plan-pending.json"
+LOST = "(original location unknown)"
+
+
+def lost_note(home):
+    return (
+        f"TICKET_HOME moved mid-operation and its new location is unknown. "
+        f"The pending file remains in the original directory; do not delete any pending file in {home} until verified."
+    )
+
+
+def log_spot(path, keep, create=True):
+    ids, keys = keep
+    if path_keys(path) & keys:
+        raise Refused(f"decision log {path} collides with a managed file; aborted")
+    sp = Spot(path)
+    try:
+        try:
+            fd = sp.open(os.O_RDWR | os.O_APPEND | (os.O_CREAT if create else 0), 0o644)
+        except FileNotFoundError:
+            if not create:
+                if not os.access(".", os.W_OK | os.X_OK, dir_fd=sp.dfd, effective_ids=True):
+                    raise Refused(
+                        f"decision log {path} does not exist and {sp.path.parent} is not writable; roadmap unchanged"
+                    )
+                return sp, None
+            raise Refused(f"cannot open decision log {path}")
+        st = os.fstat(fd)
+        if st.st_nlink != 1 or (st.st_dev, st.st_ino) in ids:
+            os.close(fd)
+            raise Refused(f"decision log {path} has extra hard links or matches a managed file; aborted")
+        return sp, fd
+    except BaseException:
+        sp.close()
+        raise
+
+
+def path_keys(p):
+    out = set()
+    for x in (os.path.normpath(str(p)), os.path.realpath(str(p))):
+        out.add(unicodedata.normalize("NFC", x).casefold())
+    return out
+
+
+def keep_ids(road):
+    ids = {road} if road else set()
+    try:
+        names = sorted(read_contract_dir())
+    except Usage as e:
+        raise Refused(f"cannot inspect contracts directory before writing decision log ({e})")
+    paths = [HOME / CONTRACT_DIR / n for n in names]
+    paths += [HOME / "board.json", HOME / "roles.json", HOME / "tasks/tasks.jsonl"]
+    keys = set()
+    for p in paths:
+        keys |= path_keys(p)
+        try:
+            st = os.stat(p)
+            ids.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+    return ids, keys
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def same_log(sp, fd, written):
+    st = os.fstat(fd)
+    try:
+        cur = os.stat(sp.name, dir_fd=sp.dfd, follow_symlinks=False)
+    except OSError:
+        cur = None
+    if cur is None or (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino) or st.st_nlink != 1:
+        raise Refused(
+            f"decision log replaced or linked during write ({sp.path}); "
+            + ("row may have gone to replaced file" if written else "row not written")
+        )
+    sp.still_here()
+
+
+def write_row(p, road, jn=None):
+    if jn:
+        jn.still_here()
+    keep = keep_ids(road)
+    if jn:
+        jn.still_here()
+    sp, fd = log_spot(p["log"], keep)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        same_log(sp, fd, False)
+        size = os.fstat(fd).st_size
+        seen = p.get("logsize")
+        if isinstance(seen, int) and size < seen:
+            raise Refused(f"decision log shrank since check ({size} < {seen} bytes); row not written")
+        sep = bool(size) and os.pread(fd, 1, size - 1) != b"\n"
+        data = (b"\n" if sep else b"") + p["row"].encode("utf-8")
+        write_all(fd, data)
+        os.fsync(fd)
+        os.fsync(sp.dfd)
+        same_log(sp, fd, True)
+        if jn:
+            jn.still_here()
+        if os.pread(fd, len(data), size) != data:
+            raise Refused("read-back mismatch after writing decision log row")
+    finally:
+        os.close(fd)
+        sp.close()
+
+
+SHOW_MAX = 1 << 20
+PEND_MAX = 256 << 10
+ROW_SHOW = 2000
+
+
+def pending_note(dfd=None):
+    path = HOME / PENDING
+    at = {"dir_fd": dfd} if dfd is not None else {}
+    name = PENDING if dfd is not None else path
+    try:
+        os.stat(name, follow_symlinks=False, **at)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"pending file {path} unreadable ({e.__class__.__name__}); inspect manually"
+    head = (
+        f"Pending file {path} exists: a previous `ms` write stopped mid-way; the roadmap may have "
+        f"updated while the decision log is missing a row. Inspect manually:"
+    )
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, **at)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise OSError("not a regular file")
+            raw = f.read(SHOW_MAX + 1)
+        p = json.loads(raw.decode("utf-8")) if len(raw) <= SHOW_MAX else None
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError) as e:
+        p, why = None, e.__class__.__name__ if isinstance(e, RecursionError) else e
+    else:
+        why = "too large" if len(raw) > SHOW_MAX else None
+    if not isinstance(p, dict) or not all(isinstance(p.get(k), str) for k in ("id", "roadpath", "log", "row")):
+        return head + f"\n  unreadable pending file ({why or 'bad format'}); inspect {path}.\nDelete after resolving: {path}."
+    row = p["row"]
+    whole = json.dumps(row, ensure_ascii=False)
+    shown = whole if len(whole) <= ROW_SHOW else (whole[:ROW_SHOW] + f"... (truncated; see {path})")
+    start = row.split(" (", 1)[0] + " ("
+    size = p.get("logsize")
+    size = f"{size} bytes" if isinstance(size, int) and not isinstance(size, bool) else "(unknown)"
+    q = shlex.quote
+    return (
+        head
+        + f"\n  ID: {p['id']}\n  roadmap: {p['roadpath']}\n  decision log: {p['log']}\n"
+        f"  expected row (JSON string): {shown}\n"
+        f"  clues: roadmap before sha256={p.get('before', '(unknown)')}, after sha256={p.get('after', '(unknown)')}, "
+        f"log size at check={size}\n"
+        f"  1. Check current roadmap sha256: sha256sum {q(p['roadpath'])}\n"
+        f"  2. Search {q(p['log'])} for line starting '{start}' containing ID {p['id']}.\n"
+        f"  3. Repair any partial line if needed.\n"
+        f"Delete after resolving: {q(str(path))}."
+    )
+
+
+PEND_TMP = re.compile(re.escape(PENDING) + r"\.tp-tmp-[0-9a-f]{32}")
+
+
+class Journal:
+    def __enter__(self):
+        root = canon(HOME)
+        if root is None:
+            raise Usage(f"TICKET_HOME cannot be a symlink: {HOME}")
+        self.root = root
+        self.dfd = open_dir(root[1], [])
+        self.held = dir_lock(self.dfd)
+        self.made = False
+        return self
+
+    def __exit__(self, *a):
+        dir_unlock(self.held)
+        os.close(self.dfd)
+
+    def still_here(self):
+        root = canon(HOME)
+        try:
+            if root != self.root:
+                raise Refused("path changed")
+            fd = open_dir(root[1], [])
+        except Refused as e:
+            raise Refused(f"TICKET_HOME {HOME} moved or changed during write ({e}); aborted")
+        try:
+            a, b = os.fstat(fd), os.fstat(self.dfd)
+        finally:
+            os.close(fd)
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+            raise Refused(f"TICKET_HOME {HOME} changed during write; aborted")
+
+    def note(self):
+        return pending_note(self.dfd)
+
+    def moved(self):
+        try:
+            self.still_here()
+            return None
+        except Refused:
+            pass
+        try:
+            return os.fsdecode(fcntl.fcntl(self.dfd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+        except (AttributeError, OSError, ValueError):
+            return LOST
+
+    def there(self):
+        try:
+            os.stat(PENDING, dir_fd=self.dfd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def check(self):
+        for e in os.scandir(self.dfd):
+            if PEND_TMP.fullmatch(e.name):
+                try:
+                    if stat.S_ISREG(os.stat(e.name, dir_fd=self.dfd, follow_symlinks=False).st_mode):
+                        os.unlink(e.name, dir_fd=self.dfd)
+                except OSError:
+                    pass
+        note = self.note()
+        if note:
+            raise Refused(note + "\nNo files changed.")
+
+    def make(self, p):
+        raw = json.dumps(p, ensure_ascii=False).encode("utf-8")
+        if len(raw) > PEND_MAX:
+            raise Refused(f"pending file would exceed {PEND_MAX} bytes; aborted")
+        tmp = f"{PENDING}.tp-tmp-{secrets.token_hex(16)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=self.dfd)
+        try:
+            try:
+                write_all(fd, raw)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.link(tmp, PENDING, src_dir_fd=self.dfd, dst_dir_fd=self.dfd, follow_symlinks=False)
+            self.made = True
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=self.dfd)
+            except OSError:
+                pass
+        os.fsync(self.dfd)
+
+    def clear(self, check=True):
+        if not self.made:
+            return
+        if check:
+            self.still_here()
+        try:
+            os.unlink(PENDING, dir_fd=self.dfd)
+        except FileNotFoundError:
+            pass
+        os.fsync(self.dfd)
+
+
+def cmd_ms(args):
+    by = None
+    if "--by" in args:
+        i = args.index("--by")
+        if i + 1 >= len(args) or not NAME_RE.fullmatch(args[i + 1]):
+            raise Usage("--by requires a valid agent name")
+        by = args[i + 1]
+        args = args[:i] + args[i + 2 :]
+    env_by = os.environ.get("TICKET_BY")
+    if by is None and env_by:
+        if not NAME_RE.fullmatch(env_by):
+            raise Usage("TICKET_BY must be a valid agent name (lowercase, hyphenated)")
+        by = env_by
+    if len(args) < 2:
+        raise Usage("ms ls|done|undo|pause|resume|owner ID ...")
+    op, cid = args[0], args[1]
+
+    def target():
+        path = contract_path(cid)
+        if not os.path.lexists(path):
+            raise Refused(f"contract not found: {cid} ({path})")
+        return path
+
+    if op == "ls":
+        note = pending_note()
+        if note:
+            print(f"ticket-plan: {note}", file=sys.stderr)
+        path = target()
+        rd = Roadmap(read_text(path).decode("utf-8"))
+        for it in rd.items:
+            st = "done" if it.done else "paused" if it.paused else "todo"
+            print(
+                " ".join(
+                    x
+                    for x in (
+                        it.code,
+                        st,
+                        it.title or "-",
+                        f"⏸ {it.pause}" if it.paused and it.pause else "",
+                        " ".join("@" + n for n in it.owners),
+                    )
+                    if x
+                )
+            )
+        return 0
+    if op not in ("done", "undo", "pause", "resume", "owner") or len(args) < 3:
+        raise Usage("ms done|undo|resume ID CODE; ms pause ID CODE TICKET; ms owner ID CODE NAME...|--clear")
+    code_, rest = args[2], args[3:]
+    with Journal() as jn:
+        jn.check()
+        tickets, roles = load_tickets(), load_roles()
+        path = target()
+        with Spot(path, under=jn.dfd) as rsp:
+            return ms_write(jn, rsp, path, cid, op, code_, rest, by, tickets, roles)
+
+
+def ms_write(jn, rsp, path, cid, op, code_, rest, by, tickets, roles):
+    rsp.lock()
+    jn.still_here()
+    rsp.still_here()
+    road = rsp.ident()
+    raw = rsp.read()
+    text0 = raw.decode("utf-8")
+    card0, cps = card_problems(text0, cid)
+    if card0 is None or cps:
+        raise Refused(
+            f"{cid} has front-matter errors (run `ticket-plan lint`): " + "; ".join(cps or ["missing front matter"])
+        )
+    rd = Roadmap(text0)
+    errs = [m for lv, m in lint_roadmap(rd, tickets, roles) if lv == "error"]
+    if errs:
+        for m in errs:
+            print(f"ERR {cid}: {m}")
+        raise Refused("roadmap has lint errors (run `ticket-plan lint`); fix before editing")
+    it = rd.item(code_)
+    if it is None:
+        raise Refused(f"milestone {code_} not found in {cid}")
+    if it.i not in {i for i, _ in milestone_lines(rd.lines)}:
+        raise Refused(f"{code_} is not under `## Milestones` (herdr-watch ignores it); aborted")
+    if op == "done":
+        new = edit_line(it, done=True, unpause=True)
+    elif op == "undo":
+        new = edit_line(it, done=False)
+    elif op == "resume":
+        new = edit_line(it, unpause=True)
+    elif op == "pause":
+        if len(rest) != 1 or not TICKET_RE.fullmatch(rest[0]):
+            raise Usage("ms pause ID CODE TICKET")
+        if it.done:
+            raise Refused(f"{code_} is already done; cannot pause")
+        if tickets is not None and rest[0] not in tickets:
+            raise Refused(f"ticket {rest[0]} not found in tasks.jsonl")
+        new = edit_line(it, pause=rest[0])
+    else:
+        if rest == ["--clear"]:
+            names = []
+        else:
+            if not rest or not all(NAME_RE.fullmatch(n) for n in rest):
+                raise Usage("ms owner ID CODE NAME... (lowercase hyphenated agent names) or --clear")
+            names = rest
+            for n in names:
+                if roles is not None and n not in roles:
+                    print(f"WARN {n} not in roles.json", file=sys.stderr)
+        new = edit_line(it, owners=names)
+    if new == it.line:
+        print(f"{code_} unchanged")
+        return 0
+    if op != "owner" and OWNER_AT.findall(new) != OWNER_AT.findall(it.line):
+        raise Refused(
+            f"change would alter @mentions on {code_} ({OWNER_AT.findall(it.line)} -> {OWNER_AT.findall(new)}); edit manually"
+        )
+    keep = text0.splitlines(keepends=True)
+    plain = text0.splitlines()
+    keep[it.i] = new + keep[it.i][len(plain[it.i]) :]
+    text = "".join(keep)
+    after = [m for lv, m in lint_roadmap(Roadmap(text), tickets, roles) if lv == "error"]
+    if after:
+        raise Refused("edit would introduce roadmap lint errors: " + "; ".join(after))
+    check_after(text0, text, it)
+    card1, cps = card_problems(text)
+    drop = lambda c: {k: v for k, v in (c or {}).items() if k != "ms"}
+    if card1 is None or cps or drop(card1) != drop(card0):
+        raise Refused(f"edit would alter {cid} contract metadata; edit manually")
+    now_item = Roadmap(text).item(code_)
+    want = list(dict.fromkeys(names)) if op == "owner" else it.owners
+    if now_item.owners != want:
+        raise Refused(
+            f"owners on {code_} parsed as {now_item.owners or '(none)'} instead of {want or '(none)'}; edit manually"
+        )
+    data = text.encode("utf-8")
+    if len(data) > MAX_BYTES:
+        raise Refused(f"updated roadmap would exceed {MAX_BYTES} bytes; aborted")
+    owner = rd.owner()
+    pend = None
+    if not (by and owner and by == owner):
+        log = rd.log_file(card0)
+        if in_contracts(log):
+            raise Refused(f"decision log cannot be inside contracts/: {log}")
+        sp, fd = log_spot(log, keep_ids(road), create=False)
+        size = 0
+        if fd is not None:
+            size = os.fstat(fd).st_size
+            os.close(fd)
+        sp.close()
+        rid = "tp-" + secrets.token_hex(6)
+        at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+        row = (
+            f"- {at} ticket-plan ({rid}): {one_line(by or '(no --by)')} modified "
+            f"{one_line(owner or '(no owner in header)')} roadmap {code(path)}: "
+            f"{code_} {code(it.line.strip())} -> {code(new.strip())}\n"
+        )
+        pend = {
+            "id": rid,
+            "roadpath": str(rsp.path),
+            "log": str(log),
+            "row": row,
+            "before": sha(raw),
+            "after": sha(data),
+            "logsize": size,
+        }
+        if len(json.dumps(pend, ensure_ascii=False).encode("utf-8")) > PEND_MAX:
+            raise Refused(
+                f"{code_} line is too long for pending file (> {PEND_MAX} bytes); edit manually or run with --by {owner}"
+            )
+
+    def ready():
+        if pend:
+            jn.make(pend)
+        jn.still_here()
+
+    try:
+        rsp.replace(data, sha(raw), ready)
+    except BaseException as e:
+        if not getattr(rsp, "renaming", False):
+            if jn.made:
+                jn.clear(check=False)
+            raise
+        if pend and isinstance(e, OSError):
+            raise Refused(f"{e}; roadmap may have changed.\n" + (pending_note() or ""))
+        raise
+    print(f"{cid} {code_}: {new}")
+    if pend:
+        try:
+            write_row(pend, road, jn)
+        except (OSError, Refused) as e:
+            moved = jn.moved()
+            note = jn.note() or ""
+            if moved == LOST:
+                where = lost_note(HOME) + "\n"
+                note = note.rsplit("\nDelete after resolving: ", 1)[0] + "\n"
+            elif moved:
+                where = f"TICKET_HOME moved mid-operation: pending file stayed in {moved}, not {HOME}.\n"
+            else:
+                where = ""
+            print(f"ticket-plan: roadmap updated, but decision log write failed ({e}).\n" + where + note, file=sys.stderr)
+            return 1
+        try:
+            jn.clear()
+        except (OSError, Refused) as e:
+            moved = jn.moved()
+            if moved == LOST:
+                print(
+                    f"ticket-plan: decision log row written (ID {pend['id']}, {pend['log']}). " + lost_note(HOME),
+                    file=sys.stderr,
+                )
+                return 1
+            where = Path(moved) / PENDING if moved else HOME / PENDING
+            if moved:
+                print(
+                    f"ticket-plan: TICKET_HOME moved mid-operation: pending file in {moved}, not {HOME}.",
+                    file=sys.stderr,
+                )
+            if jn.there():
+                tail = f" Could not remove pending file ({e}); verify ID in log and delete {where} manually."
+            else:
+                tail = f" Pending file removed, fsync unconfirmed ({e}); if {where} reappears, verify ID and delete."
+            print(f"ticket-plan: decision log row written (ID {pend['id']}, {pend['log']})." + tail, file=sys.stderr)
+            return 1
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    try:
+        if dotted(os.environ.get("TICKET_HOME")) or canon(HOME) is None:
+            raise Usage(f"TICKET_HOME must be a real directory path (no . or .., not a symlink): {HOME}")
+        cmd = {"lint": cmd_lint, "contract": cmd_contract, "ms": cmd_ms}.get(argv[0])
+        if cmd is None:
+            raise Usage(f"unknown command: {argv[0]}")
+        if argv[0] == "lint" or argv[:2] == ["contract", "ls"]:
+            note = pending_note()
+            if note:
+                print(f"ticket-plan: {note}", file=sys.stderr)
+        return cmd(argv[1:])
+    except Usage as e:
+        print(f"ticket-plan: {e}", file=sys.stderr)
+        return 2
+    except (Refused, Changed, OSError) as e:
+        print(f"ticket-plan: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

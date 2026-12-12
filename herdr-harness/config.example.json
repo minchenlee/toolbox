@@ -1,0 +1,21 @@
+{
+  "lead_orchestrator": "main-orch",
+  "default_space": "Main",
+  "default_model": "claude-opus-4-6",
+  "model_aliases": {
+    "opus": "claude-opus-4-6",
+    "sonnet": "claude-sonnet-4-6",
+    "haiku": "claude-haiku-4-5"
+  },
+  "main_push_allowed_repos": [],
+  "repo_paths": {},
+  "extra_roadmap_roots": [],
+  "watch_mute_targets": [],
+  "connector_ignore_prefixes": [],
+  "bin": {
+    "hc": "hc",
+    "herdr": "herdr",
+    "gh": "gh",
+    "slotq": "slotq"
+  }
+}
